@@ -312,7 +312,7 @@ def prefill_omitted_categories(previous, fresh_categories):
     Returns:
         set[str]: Categories to pre-check
     """
-    cached_omitted = set(previous.get("omitted_categories", []))
+    cached_omitted = set([] if previous.get("omitted_categories") is None else previous.get("omitted_categories", []))
     # only pre-check categories that still exist in the model
     return cached_omitted.intersection(fresh_categories)
 
