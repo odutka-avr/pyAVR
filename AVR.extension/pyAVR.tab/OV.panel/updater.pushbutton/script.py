@@ -1,8 +1,8 @@
 # -*- coding: utf-8 -*-
 """Апдейтер (AVR-MEP): вікно налаштувань динамічного апдейтера.
 
-Працює без add-in AVR-MEP і без манифеста: бібліотека lib\\AvrMepUpdater\\<рік>\\AvrMepUpdater.dll
-підвантажується прямо з pyRevit (див. lib\\avr_updater.py), апдейтер реєструється під AddInId pyRevit,
+Працює без add-in AVR-MEP і без манифеста: бібліотека AvrMepUpdater\\<рік>\\AvrMepUpdater.dll
+підвантажується прямо з pyRevit (див. avr_updater.py поруч), апдейтер реєструється під AddInId pyRevit,
 а схеми Extensible Storage мають публічний доступ.
 """
 from pyrevit import revit, forms
