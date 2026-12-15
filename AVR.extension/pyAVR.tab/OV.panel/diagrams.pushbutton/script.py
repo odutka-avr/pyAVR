@@ -15,13 +15,15 @@
 """
 from System.Collections.Generic import List
 from Autodesk.Revit.DB import (
-    BuiltInParameter, Element, ElementId, ElementMulticategoryFilter, ElementParameterFilter,
-    FilteredElementCollector, ParameterElement, ParameterFilterElement, ParameterFilterRuleFactory,
-    ParameterFilterUtilities, SharedParameterElement, StorageType, Transaction, TransactionGroup,
+    BuiltInCategory, BuiltInParameter, Element, ElementId, ElementMulticategoryFilter,
+    ElementParameterFilter, FamilyInstance, FilteredElementCollector, Line, ParameterElement,
+    ParameterFilterElement, ParameterFilterRuleFactory, ParameterFilterUtilities,
+    SharedParameterElement, StorageType, Transaction, TransactionGroup,
     View, View3D, ViewFamily, ViewFamilyType, ViewType)
 from pyrevit import revit, forms, script
 
 import re
+import pipe_clusters
 import clr
 clr.AddReference("PresentationFramework")
 clr.AddReference("PresentationCore")
@@ -90,6 +92,8 @@ def _unique(base, taken):
 # ---------------- Параметри й значення ----------------
 class ParamOption(object):
     """Один пункт випадаючого списку: параметр, категорії для фільтра, знайдені значення."""
+
+    is_distance = False
 
     def __init__(self, label, param_id, bip=None, guid=None, pname=None):
         self.label = label
@@ -172,7 +176,169 @@ def _build_options(doc):
                     values.add(v)
             best.values = sorted(values)
         options.append(best)
+    options.append(PipeDistanceOption(doc))
     return options
+
+
+# ---------------- Pipes: групи за відстанню ----------------
+MAX_GAP_MM = 500.0                      # макс. відстань між поверхнями елементів однієї групи
+MM_PER_FT = 304.8
+PIPE_CURVE_CATS = (BuiltInCategory.OST_PipeCurves, BuiltInCategory.OST_FlexPipeCurves)
+PIPE_GROUP_CATS = PIPE_CURVE_CATS + (BuiltInCategory.OST_PipeFitting,
+                                     BuiltInCategory.OST_PipeAccessory)
+PIPE_HOSTED_CATS = (BuiltInCategory.OST_PipeInsulations,)    # ізоляція йде за хостом
+GROUP_PREFIX = u"Труби "                # значення: «Труби 01», «Труби 02», ...
+MIN_GROUP_LENGTH_MM = 500.0             # групи з меншою сумарною довжиною труб не враховуються
+# Revit забороняє «;» в назвах видів, тому системи в назві розділені «/»: О_3D_Схема Х16/Х17
+SYSTEMS_SEPARATOR = u"/"
+
+
+_DIGITS_RE = re.compile(u"(\\d+)", re.U)
+
+
+def _natural_key(text):
+    """Натуральне сортування: Х2 < Х10 (re.split з flags в IronPython 2.7 не підтримується)."""
+    return [int(p) if p.isdigit() else p for p in _DIGITS_RE.split(text)]
+
+
+def _system_names(el):
+    """Імена систем елемента: System Name, а якщо порожній - AVR_Ім'я системи / ADSK_Имя системы.
+    Значення зі списком («Х16, Х17») розкладається на окремі системи."""
+    raw = None
+    p = el.get_Parameter(BuiltInParameter.RBS_SYSTEM_NAME_PARAM)
+    if p is not None and p.HasValue:
+        raw = p.AsString()
+    if not raw:
+        for label, bip, names in PARAM_OPTIONS:
+            for pname in names:
+                lp = el.LookupParameter(pname)
+                if lp is not None and lp.HasValue and lp.StorageType == StorageType.String:
+                    raw = lp.AsString()
+                    break
+            if raw:
+                break
+    return [s.strip() for s in re.split(u"[,;]", raw or u"") if s.strip()]
+
+
+def _xyz(p):
+    return (p.X, p.Y, p.Z)
+
+
+def _pipe_radius(el):
+    for bip in (BuiltInParameter.RBS_PIPE_OUTER_DIAMETER, BuiltInParameter.RBS_PIPE_DIAMETER_PARAM):
+        p = el.get_Parameter(bip)
+        if p is not None and p.HasValue:
+            return p.AsDouble() / 2.0
+    return 0.0
+
+
+def _pipe_points(el):
+    """Точки осі труби: пряма - 2 точки, гнучка/крива - ламана."""
+    curve = getattr(el.Location, "Curve", None)
+    if curve is not None:
+        if isinstance(curve, Line):
+            return [_xyz(curve.GetEndPoint(0)), _xyz(curve.GetEndPoint(1))]
+        return [_xyz(p) for p in curve.Tessellate()]
+    pts = getattr(el, "Points", None)          # Flex Pipe без LocationCurve
+    return [_xyz(p) for p in pts] if pts is not None else []
+
+
+def _element_shapes(el, is_curve):
+    if is_curve:
+        try:
+            pts = _pipe_points(el)
+            r = _pipe_radius(el)
+            if len(pts) >= 2:
+                return [("s", pts[i], pts[i + 1], r) for i in range(len(pts) - 1)]
+        except Exception:
+            pass
+    bb = el.get_BoundingBox(None)
+    if bb is None:
+        return []
+    return [("b", _xyz(bb.Min), _xyz(bb.Max), 0.0)]
+
+
+class PipeDistanceOption(ParamOption):
+    """Пункт «Pipes: за відстанню»: групи труб (Pipes, Flex Pipes, Fittings, Accessories),
+    між якими не більше MAX_GAP_MM. Замість фільтрів кожна група отримує вид, де інші труби
+    приховано все інше (HideElements)."""
+
+    is_distance = True
+
+    def __init__(self, doc):
+        ParamOption.__init__(self, u"Pipes: за відстанню ≤ {:g} мм".format(MAX_GAP_MM), None)
+        self.elements = {}          # int id -> Element усіх елементів труб (і ізоляції)
+        self.host_of = {}           # int id ізоляції -> int id хоста (-1, якщо хоста немає)
+        self.members = {}           # назва групи -> set(int id)
+        self.view_base = {}         # назва групи -> назва виду: «О_3D_Схема Х16/Х17»
+        self.skipped_short = 0      # груп, відкинутих через малу довжину труб
+        shapes, length, systems = {}, {}, {}
+        for bic in PIPE_GROUP_CATS:
+            for el in FilteredElementCollector(doc).OfCategory(bic).WhereElementIsNotElementType():
+                if isinstance(el, FamilyInstance) and el.SuperComponent is not None:
+                    continue                                   # вкладені сімейства
+                eid = _eid(el.Id)
+                s = _element_shapes(el, bic in PIPE_CURVE_CATS)
+                if s:
+                    shapes[eid] = s
+                    self.elements[eid] = el
+                    systems[eid] = _system_names(el)
+                    if bic in PIPE_CURVE_CATS:                 # довжина - лише по самих трубах
+                        length[eid] = sum(pipe_clusters.shape_length(x) for x in s
+                                          if x[0] == "s") * MM_PER_FT
+        if not shapes:
+            return
+        groups = pipe_clusters.cluster(shapes, MAX_GAP_MM / MM_PER_FT)
+        # допуск 0.01 мм: межа «рівно 500 мм» не повинна залежати від округлень футів
+        kept = [g for g in groups
+                if sum(length.get(k, 0.0) for k in g) >= MIN_GROUP_LENGTH_MM - 0.01]
+        self.skipped_short = len(groups) - len(kept)
+        width = max(2, len(str(len(kept))))
+        for i, group in enumerate(kept, 1):
+            label = GROUP_PREFIX + str(i).zfill(width)
+            self.members[label] = set(group)
+            names = set(n for k in group for n in systems.get(k, []))
+            self.view_base[label] = (VIEW_PREFIX + _clean(SYSTEMS_SEPARATOR.join(
+                sorted(names, key=_natural_key))) if names else VIEW_PREFIX + label)
+        self.values = sorted(self.members.keys())
+        self.category_ids = [ElementId(b) for b in PIPE_GROUP_CATS]
+        for bic in PIPE_HOSTED_CATS:
+            for el in FilteredElementCollector(doc).OfCategory(bic).WhereElementIsNotElementType():
+                host = getattr(el, "HostElementId", None)
+                self.host_of[_eid(el.Id)] = _eid(host) if host is not None else -1
+                self.elements[_eid(el.Id)] = el
+
+    @property
+    def caption(self):
+        if not self.values:
+            if self.skipped_short:
+                return u"{}  (усі групи коротші за {:g} мм)".format(self.label, MIN_GROUP_LENGTH_MM)
+            return u"{}  (немає труб у моделі)".format(self.label)
+        return u"{}  ({} груп)".format(self.label, len(self.values))
+
+    def hide_others(self, doc, view, value):
+        """Ховає на виді ВСЕ, що не входить до групи: інші труби, повітроводи, обладнання,
+        сітки тощо. Лишаються елементи групи та ізоляція її труб.
+        Ховаємо поелементно (HideElements), а не за категоріями: шаблон виду керує видимістю
+        категорій, а приховані елементи шаблоном не керуються."""
+        members = self.members[value]
+        keep = set(members)
+        keep.update(i for i, host in self.host_of.items() if host in members)
+        hide = List[ElementId]()
+        for el in FilteredElementCollector(doc, view.Id).WhereElementIsNotElementType():
+            top = el
+            if isinstance(el, FamilyInstance) and el.SuperComponent is not None:
+                while isinstance(top, FamilyInstance) and top.SuperComponent is not None:
+                    top = top.SuperComponent      # вкладені частини лишаються разом із батьком
+            if _eid(top.Id) in keep or _eid(el.Id) in keep:
+                continue
+            try:
+                if el.CanBeHidden(view):
+                    hide.Add(el.Id)
+            except Exception:
+                pass
+        if hide.Count:
+            view.HideElements(hide)
 
 
 # ---------------- Вікно ----------------
@@ -249,12 +415,9 @@ class SettingsWindow(object):
         self.cb_template.SelectedIndex = names.index(last) if last in names else 0
         root.Children.Add(self.cb_template)
 
-        note = self._label(u"Для кожного значення буде створено фільтр «{}<значення>» "
-                           u"(правило «не дорівнює», усі доступні категорії) і 3D-вид з обраним "
-                           u"шаблоном і цим фільтром, видимість якого вимкнено.".format(NAME_PREFIX),
-                           Thickness(0, 0, 0, 12))
-        note.Opacity = 0.7
-        root.Children.Add(note)
+        self.note = self._label(u"", Thickness(0, 0, 0, 12))
+        self.note.Opacity = 0.7
+        root.Children.Add(self.note)
 
         buttons = StackPanel()
         buttons.Orientation = Orientation.Horizontal
@@ -315,7 +478,24 @@ class SettingsWindow(object):
         opt = self._option()
         values = self._group_values()
         self.lst.ItemsSource = values
-        if not opt.category_ids:
+        if opt.is_distance:
+            self.note.Text = (u"Для кожної групи труб (Pipes, Flex Pipes, Pipe Fittings, Pipe Accessories; "
+                              u"відстань між елементами групи не більша за {:g} мм) буде створено 3D-вид "
+                              u"з обраним шаблоном, на якому видно лише цю групу (разом з ізоляцією), "
+                              u"усе інше приховано. Фільтри не створюються."
+                              ).format(MAX_GAP_MM)
+        else:
+            self.note.Text = (u"Для кожного значення буде створено фільтр «{}<значення>» "
+                              u"(правило «не дорівнює», усі доступні категорії) і 3D-вид з обраним "
+                              u"шаблоном і цим фільтром, видимість якого вимкнено.").format(NAME_PREFIX)
+        if opt.is_distance:
+            if not opt.values:
+                self.info.Text = u"Груп труб для створення видів немає."
+            else:
+                self.info.Text = (u"Буде створено видів: {} (усього груп труб: {}; пропущено груп із "
+                                  u"сумарною довжиною труб менше {:g} мм: {})").format(
+                    len(values), len(opt.values), MIN_GROUP_LENGTH_MM, opt.skipped_short)
+        elif not opt.category_ids:
             self.info.Text = u"Параметра немає в моделі або за ним не можна фільтрувати."
         elif not opt.values:
             self.info.Text = u"Параметр є, але жоден елемент не має заповненого значення."
@@ -425,7 +605,11 @@ def run():
     if picked is None:
         return
     opt, values, template = picked
-    mode = _template_mode(doc, template)
+    if opt.is_distance:
+        # приховані елементи не керуються шаблоном - питання про контроль фільтрів зайве
+        mode = MODE_NONE if template is None else MODE_LINK
+    else:
+        mode = _template_mode(doc, template)
     if mode is None:
         return
 
@@ -447,11 +631,13 @@ def run():
         n = _unique(NAME_PREFIX + _clean(value), taken)
         taken.add(n)
         names[value] = n
-        vn = _unique(VIEW_PREFIX + _clean(value), taken_v)
+        vbase = opt.view_base[value] if opt.is_distance else VIEW_PREFIX + _clean(value)
+        vn = _unique(vbase, taken_v)
         taken_v.add(vn)
         view_of[value] = vn
 
     created_f, updated_f, created_v, skipped_v, errors = [], [], [], [], []
+    done_groups = []
     cancelled = False
     with TransactionGroup(doc, TITLE) as tg, \
             forms.ProgressBar(title=TITLE + u" ({value} з {max_value})", cancellable=True) as pb:
@@ -470,7 +656,9 @@ def run():
             t.Start()
             is_new = False
             try:
-                pfe, is_new = _ensure_filter(doc, name, opt, value, existing_filters)
+                pfe = None
+                if not opt.is_distance:
+                    pfe, is_new = _ensure_filter(doc, name, opt, value, existing_filters)
                 new_view = vname not in view_names
                 if new_view:
                     view = View3D.CreateIsometric(doc, vft_id)
@@ -480,8 +668,11 @@ def run():
                     elif mode == MODE_COPY:
                         view.ApplyViewTemplateParameters(template)
                     view.Name = vname
-                    view.AddFilter(pfe.Id)
-                    view.SetFilterVisibility(pfe.Id, False)
+                    if opt.is_distance:
+                        opt.hide_others(doc, view, value)
+                    else:
+                        view.AddFilter(pfe.Id)
+                        view.SetFilterVisibility(pfe.Id, False)
                 t.Commit()
             except Exception as ex:
                 if t.HasStarted() and not t.HasEnded():
@@ -490,7 +681,10 @@ def run():
                     existing_filters.pop(name, None)   # створення відкочено
                 errors.append(u"{}: {}".format(value, ex))
                 continue
-            (created_f if is_new else updated_f).append(name)
+            if opt.is_distance:
+                done_groups.append(value)
+            else:
+                (created_f if is_new else updated_f).append(name)
             if new_view:
                 view_names.add(vname)
                 created_v.append(vname)
@@ -498,10 +692,14 @@ def run():
                 skipped_v.append(vname)
         tg.Assimilate()
 
-    lines = [u"Параметр: {}. Оброблено значень: {} з {}.".format(
-                 opt.label, len(created_f) + len(updated_f), len(values)),
-             u"Фільтрів створено: {}, оновлено існуючих: {}.".format(len(created_f), len(updated_f)),
-             u"3D-видів створено: {}.".format(len(created_v)),
+    if opt.is_distance:
+        lines = [u"{}. Оброблено груп: {} з {}.".format(opt.label, len(done_groups), len(values))]
+    else:
+        lines = [u"Параметр: {}. Оброблено значень: {} з {}.".format(
+                     opt.label, len(created_f) + len(updated_f), len(values)),
+                 u"Фільтрів створено: {}, оновлено існуючих: {}.".format(
+                     len(created_f), len(updated_f))]
+    lines += [u"3D-видів створено: {}.".format(len(created_v)),
              u"Шаблон: {}.".format(
                  NO_TEMPLATE if template is None else u"«{}»{}".format(
                      _name(template), u" (налаштування скопійовано, без прив'язки)"
