@@ -2,6 +2,7 @@ layout:
   - insolation
   - apt_numbering
   - rooming
+  - tep_check
   - tep_generator
   - sheet_rename
   - sheet_renumber
