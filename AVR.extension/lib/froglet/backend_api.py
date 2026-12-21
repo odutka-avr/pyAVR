@@ -85,6 +85,54 @@ def _opener():
     return _urlrequest.build_opener(_urlrequest.ProxyHandler({}))
 
 
+try:
+    _unichr = unichr          # IronPython 2.7 / CPython 2
+except NameError:
+    _unichr = chr
+
+
+try:
+    _text_types = (basestring,)
+except NameError:
+    _text_types = (str,)
+
+
+def _json_text(text):
+    """A JSON string literal of the text, ASCII only (every other character as a \\uXXXX escape). It is written here and not by
+    json.dumps: in IronPython 2.7 a .NET text is both str and unicode, json.dumps takes it for a byte string and decodes it as
+    UTF-8 as soon as it holds a character of U+0080..U+00FF, so one «Одностулкове 900×2100» broke the whole wall alignment."""
+    parts = [u'"']
+    for char in text:
+        code = ord(char)
+        if char == u'"':
+            parts.append(u'\\"')
+        elif char == u'\\':
+            parts.append(u'\\\\')
+        elif char == u'\n':
+            parts.append(u'\\n')
+        elif char == u'\r':
+            parts.append(u'\\r')
+        elif char == u'\t':
+            parts.append(u'\\t')
+        elif code < 32 or code > 126:
+            parts.append(u'\\u%04x' % code)
+        else:
+            parts.append(char)
+    parts.append(u'"')
+    return u"".join(parts)
+
+
+def _json_dumps(value):
+    if isinstance(value, _text_types):
+        return _json_text(value)
+    if isinstance(value, dict):
+        return u"{" + u",".join(_json_text(key if isinstance(key, _text_types) else u"%s" % key) + u":" + _json_dumps(item)
+                                for key, item in value.items()) + u"}"
+    if isinstance(value, (list, tuple)):
+        return u"[" + u",".join(_json_dumps(item) for item in value) + u"]"
+    return json.dumps(value)        # number, bool, None
+
+
 def _request(method, path, payload=None, timeout=CALL_TIMEOUT_SECONDS):
     url = base_url() + API_PREFIX + path
     data = None
@@ -93,7 +141,7 @@ def _request(method, path, payload=None, timeout=CALL_TIMEOUT_SECONDS):
     if token:
         headers["Authorization"] = "Bearer " + token
     if payload is not None:
-        data = json.dumps(payload).encode("utf-8")     # ASCII-only (\u escapes)
+        data = _json_dumps(payload).encode("ascii")                   # ASCII-only (\u escapes)
         headers["Content-Type"] = "application/json"
     request = _urlrequest.Request(url, data, headers)
     request.get_method = lambda: method
@@ -183,6 +231,16 @@ def placement_request(rvt_path, display_name, placement):
 def walls_align_internal(request):
     """/walls/align-internal: the plan for lib/duplicate_walls._align_internal_walls."""
     return post("/walls/align-internal", request)
+
+
+def walls_corridor_classes(polygons):
+    """/walls/corridor-classes: [{polygon, a, b, cls}] - every edge of the МЗК outlines with its class (main / lift / end / other)."""
+    return post("/walls/corridor-classes", {"polygons": [_polygon(polygon) for polygon in polygons]})["edges"]
+
+
+def walls_tilt(request):
+    """/walls/tilt: the walls that run at a slant to the footprint side they stand along, turned onto its direction."""
+    return post("/walls/tilt", request)
 
 
 def walls_align_external(request):
@@ -280,7 +338,8 @@ def group_footprints(items, section_items=None):
 def order_footprints(items, open_ids, core_polygons):
     body = post("/layout/order", {
         "items": [
-            {"id": int(item["id"]), "footprint": [[p[0], p[1]] for p in item["footprint"]]} for item in items
+            {"id": int(item["id"]), "footprint": [[p[0], p[1]] for p in item["footprint"]], "added": item.get("added")}
+            for item in items
         ],
         "openIds": [int(value) for value in open_ids],
         "corePolygons": [[[p[0], p[1]] for p in polygon] for polygon in core_polygons],
@@ -325,6 +384,15 @@ def dominant_direction_rad(polygons):
 def room_rules(request):
     """/placement/room-rules (see backend/froglet_backend/schemas.py)."""
     return post("/placement/room-rules", request)
+
+
+def rebalance_all(entries, stair_polygons):
+    """/placement/rebalance-all: the final pass over a floor - which apartments to mirror, judged on the whole floor."""
+    body = post("/placement/rebalance-all", {
+        "entries": entries,
+        "stairPolygons": [[[p[0], p[1]] for p in polygon] for polygon in stair_polygons],
+    })
+    return body["mirror"], body.get("notes") or []
 
 
 def rebalance_neighbours(entries, new_group_id, stair_polygons):

@@ -79,6 +79,46 @@ def list_views(document):
     return entries
 
 
+_ROTATION_PREFIX = u"rotations::"
+
+
+def set_rotation(document, view, direction, roofs):
+    """Remember how the plan `view` is turned: `direction` (radians, project axes - the one that shows vertically) and
+    the roofs it was taken from (the plan is cropped to them). Kept per plan, as the project's Angle to True North is
+    one for all of them and is set again every time a plan is opened."""
+    data = _load()
+    data.setdefault(_ROTATION_PREFIX + _key(document), {})[view.UniqueId] = {
+        "direction": direction,
+        "roofs": [roof.UniqueId for roof in roofs],
+    }
+    _save(data)
+
+
+def get_rotation(document, view):
+    """(direction, [the roofs that still exist]) remembered for `view`, or (None, [])."""
+    try:
+        entry = _load().get(_ROTATION_PREFIX + _key(document), {}).get(view.UniqueId)
+        if not entry:
+            return None, []
+        roofs = [document.GetElement(unique_id) for unique_id in entry.get("roofs", [])]
+        return entry.get("direction"), [roof for roof in roofs if roof is not None]
+    except Exception:
+        return None, []
+
+
+def replace_roof(document, old_unique_id, new_unique_id):
+    """A roof was made anew (footprint_cleanup): the plans that remember it remember the new one."""
+    data = _load()
+    changed = False
+    for entry in data.get(_ROTATION_PREFIX + _key(document), {}).values():
+        roofs = entry.get("roofs", [])
+        if old_unique_id in roofs:
+            roofs[roofs.index(old_unique_id)] = new_unique_id
+            changed = True
+    if changed:
+        _save(data)
+
+
 _SECTION_PREFIX = u"sections::"
 
 

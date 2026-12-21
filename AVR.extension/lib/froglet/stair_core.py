@@ -37,7 +37,7 @@ from Autodesk.Revit.DB import (
 from System.Collections.Generic import List
 
 # Roof types (by name) of the stair/lift node: "сходово-ліфтовий вузол".
-_CORE_TYPE_WORDS = (u"сходов", u"ліфт", u"лифт")
+_CORE_TYPE_WORDS = (u"сходов", u"ліфт", u"лифт", u"stairs")        # ("0k Stairs boundary" is a stair/lift node, too)
 _PARALLEL_SIN = math.sin(math.radians(10.0))
 _Z_TOLERANCE_FT = 1.0
 
@@ -818,9 +818,44 @@ def _copy_core(document, src_doc, source, mid, angle, base_z, mzk_roof_id):
         options.SetDuplicateTypeNamesHandler(agp.UseDestinationTypes())
 
         move = XYZ(mid[0] - source["faceX"], mid[1] - source["faceY"], base_z - source["zBottom"])
-        new_ids = ElementTransformUtils.CopyElements(
-            src_doc, ids, document, Transform.CreateTranslation(move), options
-        )
+        translation = Transform.CreateTranslation(move)
+        try:
+            new_ids = ElementTransformUtils.CopyElements(src_doc, ids, document, translation, options)
+        except Exception as error:
+            # "Container m_big2SmallMap2 was found to contain duplicate entries": Revit's mapping of the types of the copied elements
+            # meets two types of one name; the elements are copied one by one then - what cannot be copied is left out and named.
+            _log(u"  CopyElements усім разом не вдалося ({}) - копіюю по одному елементу.".format(error))
+            new_ids = List[ElementId]()
+            failed = []
+            for element_id in ids:
+                one = List[ElementId]()
+                one.Add(element_id)
+                try:
+                    for copied in ElementTransformUtils.CopyElements(src_doc, one, document, translation, options):
+                        new_ids.Add(copied)
+                except Exception as one_error:
+                    # A group that cannot be copied as a group: its members are copied (they are grouped again below).
+                    try:
+                        source_element = src_doc.GetElement(element_id)
+                        if isinstance(source_element, Group):
+                            members = List[ElementId]()
+                            for member_id in source_element.GetMemberIds():
+                                members.Add(member_id)
+                            for copied in ElementTransformUtils.CopyElements(src_doc, members, document, translation, options):
+                                new_ids.Add(copied)
+                            _log(u"  групу не скопійовано як групу, її члени ({}) скопійовано окремо.".format(members.Count))
+                            continue
+                    except Exception as members_error:
+                        one_error = u"{}; члени групи: {}".format(one_error, members_error)
+                    try:
+                        element = src_doc.GetElement(element_id)
+                        label = u"{} «{}»".format(element.Category.Name if element.Category is not None else u"?",
+                                                  element.Name)
+                    except Exception:
+                        label = u"Id {}".format(_id_int(element_id))
+                    failed.append(u"{} ({})".format(label, one_error))
+            _log(u"  поштучно скопійовано {} з {}; не вдалося: {}".format(
+                new_ids.Count, ids.Count, u"; ".join(failed[:8]) if failed else u"-"))
         if new_ids is None or new_ids.Count == 0:
             raise Exception(u"CopyElements нічого не скопіював")
 

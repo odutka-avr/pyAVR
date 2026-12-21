@@ -9,7 +9,7 @@ import math
 
 def _is_stair_core_type_name(name):
     name = (name or u"").lower()
-    return u"сходов" in name or u"ліфт" in name or u"лифт" in name
+    return u"сходов" in name or u"ліфт" in name or u"лифт" in name or u"stairs" in name
 
 
 def _is_mzk_type_name(name):

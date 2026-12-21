@@ -1,14 +1,15 @@
-<Window xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+﻿<Window xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
         xmlns:shell="clr-namespace:System.Windows.Shell;assembly=PresentationFramework"
         Title="Froglet"
-        Height="1000" Width="760"
+        Height="1000" Width="780"
         MinHeight="520" MinWidth="700"
-        WindowStartupLocation="CenterScreen"
+        WindowStartupLocation="Manual"
         WindowState="Normal"
         UseLayoutRounding="True"
         ShowInTaskbar="True"
         FontFamily="Roboto Condensed, Segoe UI"
+        FontSize="13.5"
         BorderBrush="#555B63" BorderThickness="1"
         Background="White">
 
@@ -86,6 +87,7 @@
             <Setter Property="Margin" Value="0,0,6,8" />
             <Setter Property="Padding" Value="6,5" />
             <Setter Property="MinWidth" Value="48" />
+            <Setter Property="FontSize" Value="13.5" />
             <Setter Property="Background" Value="#FFFFFF" />
             <Setter Property="BorderBrush" Value="{StaticResource AvrLineStrongBrush}" />
             <Setter Property="BorderThickness" Value="1" />
@@ -117,7 +119,7 @@
             <Setter Property="Margin" Value="0,0,4,0" />
             <Setter Property="Padding" Value="6,4" />
             <Setter Property="MinWidth" Value="26" />
-            <Setter Property="FontSize" Value="12" />
+            <Setter Property="FontSize" Value="13.5" />
             <Setter Property="Background" Value="#FFFFFF" />
             <Setter Property="BorderBrush" Value="{StaticResource AvrLineStrongBrush}" />
             <Setter Property="BorderThickness" Value="1" />
@@ -144,15 +146,15 @@
         </Style>
 
         <Style x:Key="GroupHeaderStyle" TargetType="TextBlock">
-            <Setter Property="FontWeight" Value="SemiBold" />
-            <Setter Property="FontSize" Value="13" />
+            <Setter Property="FontWeight" Value="Normal" />
+            <Setter Property="FontSize" Value="17" />
             <Setter Property="Foreground" Value="{StaticResource AvrInkBrush}" />
             <Setter Property="Margin" Value="0,0,0,6" />
         </Style>
 
         <Style x:Key="ErrorTextStyle" TargetType="TextBlock">
             <Setter Property="Foreground" Value="{StaticResource AvrRustBrush}" />
-            <Setter Property="FontSize" Value="11" />
+            <Setter Property="FontSize" Value="13.5" />
             <Setter Property="Margin" Value="0,2,0,0" />
             <Setter Property="TextWrapping" Value="Wrap" />
         </Style>
@@ -362,7 +364,7 @@
                                           IsChecked="{Binding IsExpanded, Mode=TwoWay, RelativeSource={RelativeSource TemplatedParent}}">
                                 <ToggleButton.Template>
                                     <ControlTemplate TargetType="ToggleButton">
-                                        <Border Background="{TemplateBinding Background}" Padding="6,8">
+                                        <Border Background="{TemplateBinding Background}" Padding="0,8,6,8">
                                             <Grid>
                                                 <Grid.ColumnDefinitions>
                                                     <ColumnDefinition Width="32" />
@@ -427,6 +429,34 @@
                                 <Setter TargetName="Label" Property="TextDecorations" Value="Underline" />
                             </Trigger>
                         </ControlTemplate.Triggers>
+                    </ControlTemplate>
+                </Setter.Value>
+            </Setter>
+        </Style>
+
+        <!-- The wrapped text written inside a button as its own TextBlock (it takes the Foreground of the Button). -->
+        <Style x:Key="ButtonWrapTextStyle" TargetType="TextBlock">
+            <Setter Property="TextWrapping" Value="Wrap" />
+            <Setter Property="TextAlignment" Value="Center" />
+        </Style>
+
+        <!-- The buttons beside the scheme: the look of FlashActionButtonStyle, but the press is NOT animated - the work that
+             follows holds Revit's UI thread and an animation stays half done on the screen. The code turns the Button
+             black with white text and draws it at once (`_flash_scheme_button`). -->
+        <Style x:Key="SchemeActionButtonStyle" TargetType="Button">
+            <Setter Property="Background" Value="White" />
+            <Setter Property="Foreground" Value="#171C21" />
+            <Setter Property="FontSize" Value="13.5" />
+            <Setter Property="FontWeight" Value="Normal" />
+            <Setter Property="Cursor" Value="Hand" />
+            <Setter Property="Focusable" Value="False" />
+            <Setter Property="Template">
+                <Setter.Value>
+                    <ControlTemplate TargetType="Button">
+                        <Border Background="{TemplateBinding Background}" BorderBrush="{StaticResource AvrLineStrongBrush}"
+                                BorderThickness="1" CornerRadius="2" Padding="{TemplateBinding Padding}">
+                            <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center" />
+                        </Border>
                     </ControlTemplate>
                 </Setter.Value>
             </Setter>
@@ -690,7 +720,7 @@
             <Setter Property="Margin" Value="0" />
             <Setter Property="Background" Value="Transparent" />
             <Setter Property="Foreground" Value="{StaticResource AvrTextMutedBrush}" />
-            <Setter Property="FontSize" Value="13" />
+            <Setter Property="FontSize" Value="13.5" />
             <Setter Property="Template">
                 <Setter.Value>
                     <ControlTemplate TargetType="TabItem">
@@ -761,8 +791,14 @@
                      small gap of this row's own background above them,
                      Chrome-style. -->
                 <Grid Grid.Row="0" Height="46" Background="#E9EAEC">
-                    <TabPanel IsItemsHost="True" Margin="18,0,180,0" VerticalAlignment="Bottom"
-                              shell:WindowChrome.IsHitTestVisibleInChrome="True" />
+                    <!-- ONE row of tabs: a StackPanel never wraps (a TabPanel put the tabs that did not fit on a second row,
+                         out of sight above the strip); the code keeps them within the width (_update_tab_overflow). The
+                         Grid around clips what would still run out under the caption buttons. -->
+                    <Grid Margin="0,0,180,0" ClipToBounds="True" VerticalAlignment="Bottom"
+                          shell:WindowChrome.IsHitTestVisibleInChrome="True">
+                        <StackPanel IsItemsHost="True" Orientation="Horizontal" Margin="12,0,0,0" HorizontalAlignment="Left"
+                                    shell:WindowChrome.IsHitTestVisibleInChrome="True" />
+                    </Grid>
                 </Grid>
                 <Border Grid.Row="1" Background="White">
                     <ContentPresenter ContentSource="SelectedContent" />
@@ -779,9 +815,9 @@
     </TabItem.Header>
     <Grid Margin="10">
         <Grid.ColumnDefinitions>
-            <ColumnDefinition x:Name="LeftColumnDefinition" Width="300" MinWidth="220" />
+            <ColumnDefinition x:Name="LeftColumnDefinition" Width="350" MinWidth="300" />
             <ColumnDefinition Width="6" />
-            <ColumnDefinition Width="*" MinWidth="380" />
+            <ColumnDefinition Width="*" MinWidth="300" />
         </Grid.ColumnDefinitions>
         <Grid.RowDefinitions>
             <!-- Shared title row - Auto height takes the MAX of both
@@ -795,7 +831,9 @@
 
         <!-- ============ TITLES (same row, both columns) ============ -->
         <StackPanel Grid.Row="0" Grid.Column="0" Margin="0,0,8,14">
-            <TextBlock Text="Налаштування параметрів" Style="{StaticResource ColumnTitleStyle}" TextWrapping="Wrap" />
+            <!-- The title keeps the window's title size; in the narrow column it goes to a second line instead of being cut. -->
+            <TextBlock Text="Налаштування параметрів" Style="{StaticResource ColumnTitleStyle}"
+                       TextWrapping="Wrap" />
             <TextBlock Text="Параметри квартир" Style="{StaticResource ColumnSubtitleStyle}" />
         </StackPanel>
 
@@ -808,6 +846,7 @@
         <Grid Grid.Row="1" Grid.Column="0">
             <Grid.RowDefinitions>
                 <RowDefinition Height="*" />
+                <RowDefinition Height="Auto" />
                 <RowDefinition Height="Auto" />
             </Grid.RowDefinitions>
 
@@ -852,14 +891,14 @@
                                 <ColumnDefinition Width="*" />
                             </Grid.ColumnDefinitions>
                             <StackPanel Grid.Column="0">
-                                <TextBlock Text="Мінімальна площа" FontSize="11" Foreground="#5C636B" />
+                                <TextBlock Text="Мінімальна площа" Style="{StaticResource BodyTextStyle}" />
                                 <!-- Height from a toggle declared ABOVE these boxes (a binding to WPRToggle, which comes later in the file, was not resolved: the boxes stayed at their natural, smaller height). -->
-                                <TextBox x:Name="AreaMinTextBox" Height="{Binding ActualHeight, ElementName=TypeStudioToggle}" Padding="8,0" VerticalContentAlignment="Center" />
+                                <TextBox x:Name="AreaMinTextBox" FontSize="13.5" Height="{Binding ActualHeight, ElementName=TypeStudioToggle}" Padding="8,0" VerticalContentAlignment="Center" />
                             </StackPanel>
                             <TextBlock Grid.Column="1" Text="—" HorizontalAlignment="Center" VerticalAlignment="Bottom" Margin="0,0,0,6" />
                             <StackPanel Grid.Column="2">
-                                <TextBlock Text="Максимальна площа" FontSize="11" Foreground="#5C636B" />
-                                <TextBox x:Name="AreaMaxTextBox" Height="{Binding ActualHeight, ElementName=TypeStudioToggle}" Padding="8,0" VerticalContentAlignment="Center" />
+                                <TextBlock Text="Максимальна площа" Style="{StaticResource BodyTextStyle}" />
+                                <TextBox x:Name="AreaMaxTextBox" FontSize="13.5" Height="{Binding ActualHeight, ElementName=TypeStudioToggle}" Padding="8,0" VerticalContentAlignment="Center" />
                             </StackPanel>
                         </Grid>
                         <TextBlock x:Name="AreaErrorText" Style="{StaticResource ErrorTextStyle}" Text="" />
@@ -873,11 +912,11 @@
                              exactly the same width and stretch edge-to-edge,
                              instead of each auto-sizing to its own label's
                              length ("Наскрізне" wider than "Рядове"). -->
-                        <UniformGrid Columns="2">
-                            <ToggleButton x:Name="WPRToggle" Tag="R" Content="Рядове" Style="{StaticResource FilterToggleStyle}" />
-                            <ToggleButton x:Name="WPCToggle" Tag="C" Content="Кутове" Style="{StaticResource FilterToggleStyle}" />
-                            <ToggleButton x:Name="WPLToggle" Tag="L" Content="Наскрізне" Style="{StaticResource FilterToggleStyle}" />
-                            <ToggleButton x:Name="WPNToggle" Tag="N" Content="Торцеве" Style="{StaticResource FilterToggleStyle}" />
+                        <UniformGrid Columns="4">
+                            <ToggleButton x:Name="WPRToggle" Tag="R" Content="Рядове" Padding="3,5" Style="{StaticResource FilterToggleStyle}" />
+                            <ToggleButton x:Name="WPCToggle" Tag="C" Content="Кутове" Padding="3,5" Style="{StaticResource FilterToggleStyle}" />
+                            <ToggleButton x:Name="WPLToggle" Tag="L" Content="Наскрізне" Padding="3,5" Style="{StaticResource FilterToggleStyle}" />
+                            <ToggleButton x:Name="WPNToggle" Tag="N" Content="Торцеве" Padding="3,5" Style="{StaticResource FilterToggleStyle}" />
                         </UniformGrid>
                     </StackPanel>
                 </Border>
@@ -902,26 +941,63 @@
                                 <ColumnDefinition Width="*" />
                             </Grid.ColumnDefinitions>
                             <StackPanel Grid.Column="0">
-                                <TextBlock Text="Ширина" FontSize="11" Foreground="#5C636B" />
-                                <TextBox x:Name="DimWidthTextBox" Height="{Binding ActualHeight, ElementName=WPRToggle}" Padding="8,0" VerticalContentAlignment="Center" />
+                                <TextBlock Text="Ширина" Style="{StaticResource BodyTextStyle}" />
+                                <TextBox x:Name="DimWidthTextBox" FontSize="13.5" Height="{Binding ActualHeight, ElementName=WPRToggle}" Padding="8,0" VerticalContentAlignment="Center" />
                             </StackPanel>
                             <TextBlock Grid.Column="1" Text="×" HorizontalAlignment="Center" VerticalAlignment="Bottom" Margin="0,0,0,6" />
                             <StackPanel Grid.Column="2">
-                                <TextBlock Text="Довжина" FontSize="11" Foreground="#5C636B" />
-                                <TextBox x:Name="DimLengthTextBox" Height="{Binding ActualHeight, ElementName=WPRToggle}" Padding="8,0" VerticalContentAlignment="Center" />
+                                <TextBlock Text="Довжина" Style="{StaticResource BodyTextStyle}" />
+                                <TextBox x:Name="DimLengthTextBox" FontSize="13.5" Height="{Binding ActualHeight, ElementName=WPRToggle}" Padding="8,0" VerticalContentAlignment="Center" />
                             </StackPanel>
                         </Grid>
-                        <TextBlock Text="Похибка" FontSize="11" Foreground="#5C636B" />
-                        <TextBox x:Name="DimToleranceTextBox" Margin="0,0,10,0" Height="{Binding ActualHeight, ElementName=WPRToggle}" Padding="8,0" VerticalContentAlignment="Center" />
+                        <TextBlock Text="Похибка" Style="{StaticResource BodyTextStyle}" />
+                        <TextBox x:Name="DimToleranceTextBox" FontSize="13.5" Margin="0,0,10,0" Height="{Binding ActualHeight, ElementName=WPRToggle}" Padding="8,0" VerticalContentAlignment="Center" />
                         <TextBlock x:Name="DimErrorText" Style="{StaticResource ErrorTextStyle}" Text="" />
                     </StackPanel>
                 </Border>
 
+                <!-- What the mouse does on a card: right under the nominal sizes, behind a divider. -->
+                <Border Height="1" Background="#C8CBCF" Margin="0,4,0,16" />
+                <StackPanel x:Name="CardHintPanel" Margin="0,0,10,12">
+                    <Grid Margin="0,0,0,5">
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="16" />
+                            <ColumnDefinition Width="*" />
+                        </Grid.ColumnDefinitions>
+                        <TextBlock Text="•" Foreground="#5C636B" FontSize="13.5" />
+                        <TextBlock Grid.Column="1" Text="1 ЛКМ - вибір планування" TextWrapping="Wrap" Foreground="#5C636B" FontSize="13.5" />
+                    </Grid>
+                    <Grid Margin="0,0,0,5">
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="16" />
+                            <ColumnDefinition Width="*" />
+                        </Grid.ColumnDefinitions>
+                        <TextBlock Text="•" Foreground="#5C636B" FontSize="13.5" />
+                        <TextBlock Grid.Column="1" Text="2 ЛКМ - вибір планування та запуск скрипту" TextWrapping="Wrap" Foreground="#5C636B" FontSize="13.5" />
+                    </Grid>
+                    <Grid>
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="16" />
+                            <ColumnDefinition Width="*" />
+                        </Grid.ColumnDefinitions>
+                        <TextBlock Text="•" Foreground="#5C636B" FontSize="13.5" />
+                        <TextBlock Grid.Column="1" Text="Натиск колесика миші на квартиру - відкриття окремої вкладки цього планування" TextWrapping="Wrap" Foreground="#5C636B" FontSize="13.5" />
+                    </Grid>
+                </StackPanel>
             </StackPanel>
         </ScrollViewer>
 
-        <TextBlock x:Name="StatusText" Grid.Row="1" TextWrapping="Wrap"
-                   Foreground="#5C636B" FontSize="11" Margin="0,8,8,0" />
+        <!-- A divider over the status line ("Готово." / "Обрано: ..."). -->
+        <Border Grid.Row="1" Height="1" Background="#C8CBCF" Margin="0,10,8,0" VerticalAlignment="Bottom" />
+
+        <!-- The messages of the window are not shown here: every text the code puts in StatusText (it stays, collapsed) goes to the
+             log (apartment_bank_window._install_status_log), and "log" in the left corner opens it. -->
+        <Grid Grid.Row="2" Margin="0,14,8,0">
+            <TextBlock x:Name="StatusText" Visibility="Collapsed" TextWrapping="Wrap" Foreground="#5C636B" FontSize="13.5" />
+            <TextBlock x:Name="FloorGroupLogLink" Text="log" HorizontalAlignment="Left"
+                       VerticalAlignment="Top" Foreground="#5C636B" FontSize="13.5"
+                       TextDecorations="Underline" Cursor="Hand" ToolTip="Повідомлення Froglet" />
+        </Grid>
 
         </Grid>
 
@@ -956,38 +1032,46 @@
                  both sources of drift, so "Сортування:" lines up with
                  "Тип квартири" exactly, not approximately). -->
             <Border x:Name="ToolbarBorder" Grid.Row="0" Padding="0,12,0,8">
-              <!-- A WrapPanel: in a narrow window the groups go to the next line instead of lying over each other. -->
-              <WrapPanel VerticalAlignment="Top">
+              <!-- ONE row: the sort drop-down takes what the size buttons leave (a Grid: nothing goes to a second line). -->
+              <Grid VerticalAlignment="Top">
+                <Grid.ColumnDefinitions>
+                    <ColumnDefinition Width="*" />
+                    <ColumnDefinition Width="Auto" />
+                </Grid.ColumnDefinitions>
 
-                <StackPanel Orientation="Horizontal" VerticalAlignment="Top" Margin="0,0,14,6">
+                <Grid Grid.Column="0" VerticalAlignment="Top" Margin="0,0,14,6">
+                    <Grid.ColumnDefinitions>
+                        <ColumnDefinition Width="Auto" />
+                        <!-- The box is no wider than "Найбільш підходяще" needs (195): a longer choice is cut short in the closed box,
+                             the list is as wide as its items; in a narrower column it shrinks. -->
+                        <ColumnDefinition Width="*" MaxWidth="195" />
+                    </Grid.ColumnDefinitions>
                     <TextBlock Text="Сортування:" VerticalAlignment="Top" Margin="0,4,6,0" />
-                    <ComboBox x:Name="SortComboBox" Width="240" VerticalAlignment="Top">
+                    <ComboBox x:Name="SortComboBox" Grid.Column="1" MinWidth="110" VerticalAlignment="Top">
                         <ComboBoxItem Tag="area-asc" Content="За площею від найменшого до найбільшого" />
                         <ComboBoxItem Tag="area-desc" Content="За площею від найбільшого до найменшого" />
                         <ComboBoxItem Tag="type-asc" Content="За типом від найменшого до найбільшого" />
                         <ComboBoxItem Tag="type-desc" Content="За типом від найбільшого до найменшого" />
                         <ComboBoxItem Tag="best-fit" Content="Найбільш підходяще" />
                     </ComboBox>
-                </StackPanel>
+                </Grid>
 
-                <!-- "Розмір" and "На сторінці" have no buttons any more (fixed: `_FIXED_CARD_SIZE`, `_FIXED_PAGE_SIZE`); the radios stay for the code, hidden. -->
-                <StackPanel Visibility="Collapsed">
-                <StackPanel Orientation="Horizontal">
+                <!-- The size of the cards: S - 4 in a row, M - 2 (the default), L - 1 (`_CARD_COLUMNS_BY_SIZE`). -->
+                <StackPanel Grid.Column="1" Orientation="Horizontal" VerticalAlignment="Top" Margin="0,0,0,6">
                     <TextBlock Text="Розмір:" VerticalAlignment="Top" Margin="0,4,6,0" />
-                    <RadioButton x:Name="CardSizeSRadio" GroupName="CardSize" Tag="s" Content="S" Style="{StaticResource PickerRadioStyle}" VerticalAlignment="Top" />
-                    <RadioButton x:Name="CardSizeMRadio" GroupName="CardSize" Tag="m" Content="M" Style="{StaticResource PickerRadioStyle}" VerticalAlignment="Top" />
-                    <RadioButton x:Name="CardSizeLRadio" GroupName="CardSize" Tag="l" Content="L" Style="{StaticResource PickerRadioStyle}" VerticalAlignment="Top" />
+                    <RadioButton x:Name="CardSizeSRadio" GroupName="CardSize" Tag="s" Content="S" ToolTip="4 квартири в рядку" Style="{StaticResource PickerRadioStyle}" VerticalAlignment="Top" />
+                    <RadioButton x:Name="CardSizeMRadio" GroupName="CardSize" Tag="m" Content="M" ToolTip="2 квартири в рядку" Style="{StaticResource PickerRadioStyle}" VerticalAlignment="Top" />
+                    <RadioButton x:Name="CardSizeLRadio" GroupName="CardSize" Tag="l" Content="L" ToolTip="1 квартира в рядку" Style="{StaticResource PickerRadioStyle}" VerticalAlignment="Top" />
                 </StackPanel>
 
-                <StackPanel Orientation="Horizontal">
-                    <TextBlock Text="На сторінці:" VerticalAlignment="Top" Margin="0,4,6,0" />
+                <!-- "На сторінці" has no buttons (fixed: `_FIXED_PAGE_SIZE`); the radios stay for the code, hidden. -->
+                <StackPanel Grid.Column="1" Visibility="Collapsed">
                     <RadioButton x:Name="PageSize8Radio" GroupName="PageSize" Tag="8" Content="8" Style="{StaticResource PickerRadioStyle}" VerticalAlignment="Top" />
                     <RadioButton x:Name="PageSize12Radio" GroupName="PageSize" Tag="12" Content="12" Style="{StaticResource PickerRadioStyle}" VerticalAlignment="Top" />
                     <RadioButton x:Name="PageSize20Radio" GroupName="PageSize" Tag="20" Content="20" Style="{StaticResource PickerRadioStyle}" VerticalAlignment="Top" />
                     <RadioButton x:Name="PageSize32Radio" GroupName="PageSize" Tag="32" Content="32" Style="{StaticResource PickerRadioStyle}" VerticalAlignment="Top" />
                 </StackPanel>
-                </StackPanel>
-              </WrapPanel>
+              </Grid>
             </Border>
 
             <!-- Apartment grid - UniformGrid (not WrapPanel) so the
@@ -1004,7 +1088,7 @@
                     <TextBlock x:Name="EmptyStateText"
                                HorizontalAlignment="Center" VerticalAlignment="Center"
                                TextAlignment="Center" TextWrapping="Wrap"
-                               Foreground="#5C636B" FontSize="14" MaxWidth="380"
+                               Foreground="#5C636B" FontSize="13.5" MaxWidth="380"
                                Visibility="Collapsed" />
                 </Grid>
             </Border>
@@ -1022,7 +1106,7 @@
                 </Grid.ColumnDefinitions>
                 <StackPanel x:Name="PaginationPanel" Grid.Column="0" Orientation="Horizontal" HorizontalAlignment="Left" VerticalAlignment="Center" />
                 <TextBlock x:Name="PageCountText" Grid.Column="1" HorizontalAlignment="Center" VerticalAlignment="Center" Margin="8,0"
-                           Foreground="#5C636B" FontSize="12" />
+                           Foreground="#5C636B" FontSize="13.5" />
                 <Button x:Name="RunButton" Grid.Column="2" Content="Запустити"
                         Style="{StaticResource PrimaryActionButtonStyle}"
                         MinWidth="110" Padding="14,9"
@@ -1040,8 +1124,8 @@
             </StackPanel>
         </TabItem.Header>
         <!-- Same outer layout as the "Банк квартир" tab (10px margin, button row
-             8px below the content) so "Запустити" sits in exactly the same spot. -->
-        <Grid Margin="10">
+             8px below the content) so "Запустити" sits in exactly the same spot; only the left side is nearer the edge. -->
+        <Grid Margin="2,10,10,10">
         <Grid.RowDefinitions>
             <RowDefinition Height="*" />
             <RowDefinition Height="Auto" />
@@ -1054,7 +1138,7 @@
                 <Expander.Header>
                     <StackPanel>
                         <TextBlock Text="1. Вибір поверху" Style="{StaticResource ColumnTitleStyle}" />
-                        <TextBlock Text="Виберіть roof на рівні якого знаходиться поверх, який ви хочете розпланувати, та виберіть геометрію яку будете розплановувати та підтвердьте натиснувши finish зверху зліва в Revit." TextWrapping="Wrap" Style="{StaticResource ColumnSubtitleStyle}" Margin="0,9,0,0" />
+                        <TextBlock Text="Виберіть roof на рівні якого знаходиться поверх, який ви хочете розпланувати, та виберіть геометрію яку будете розплановувати та натисніть кнопку &quot;Підтвердити вибір квартир&quot; нижче." TextWrapping="Wrap" Style="{StaticResource ColumnSubtitleStyle}" Margin="0,9,0,0" />
                     </StackPanel>
                 </Expander.Header>
             <StackPanel Margin="18,6,0,24">
@@ -1063,9 +1147,15 @@
                         Style="{StaticResource FlashActionButtonStyle}"
                         Padding="18,9" HorizontalAlignment="Left" Visibility="Collapsed" />
 
-                <Button x:Name="SelectLevelSectionButton" Content="Вибір окремого поверху та квартир"
-                        Style="{StaticResource FlashActionButtonStyle}"
-                        Padding="18,9" HorizontalAlignment="Left" />
+                <WrapPanel>
+                    <Button x:Name="SelectLevelSectionButton" Content="Вибір окремого поверху та квартир"
+                            Style="{StaticResource FlashActionButtonStyle}"
+                            Padding="18,9" HorizontalAlignment="Left" />
+                    <!-- The same as "Finish" on Revit's options bar: there only while the footprints are being chosen. -->
+                    <Button x:Name="ConfirmRoofsButton" Content="Підтвердити вибір квартир"
+                            Style="{StaticResource FlashActionButtonStyle}"
+                            Padding="18,9" Margin="10,0,0,0" Visibility="Collapsed" />
+                </WrapPanel>
                 <!-- Always there; "Поки не створено жодного плану поверху" while there are no created views. -->
                 <StackPanel x:Name="CreatedViewsPanel">
                     <Border Height="1" Background="#ECEEEC" Margin="0,14,0,14" />
@@ -1115,9 +1205,10 @@
                         <Grid.ColumnDefinitions>
                             <ColumnDefinition Width="Auto" />
                             <ColumnDefinition Width="Auto" />
+                            <!-- The buttons and the types share what is left of the width equally. -->
+                            <ColumnDefinition Width="*" MaxWidth="260" />
                             <ColumnDefinition Width="Auto" />
-                            <ColumnDefinition Width="Auto" />
-                            <ColumnDefinition Width="*" />
+                            <ColumnDefinition Width="*" MaxWidth="260" />
                         </Grid.ColumnDefinitions>
                         <ItemsControl Grid.Column="0" x:Name="AvailableGroupsList" />
                         <Border x:Name="SchemeDividerLeft" Grid.Column="1" Width="1" Background="#C8CBCF" Margin="12,0,0,0" />
@@ -1125,29 +1216,33 @@
                              "Автоматичний вибір планувань для решти плям" is always there (every footprint with no layout confirmed); the others
                              only while footprints are chosen: "Автоматичний вибір планувань" (the chosen ones only), "Вибрати решту плям цього
                              типу", and - when a footprint that already has its layout is chosen - "Очистити". -->
-                        <StackPanel x:Name="SchemeSidePanel" Grid.Column="2" Width="170" HorizontalAlignment="Left" VerticalAlignment="Top" Margin="12,0,0,0">
+                        <StackPanel x:Name="SchemeSidePanel" Grid.Column="2" VerticalAlignment="Top" Margin="12,0,12,0">
                             <TextBlock Text="Параметри вибору:" Style="{StaticResource ColumnSubtitleStyle}" Margin="0,0,0,12" />
-                            <Button x:Name="AutoPickPlansButton" Style="{StaticResource FlashActionButtonStyle}" Padding="10,8"
+                            <Button x:Name="AutoPickPlansButton" Style="{StaticResource SchemeActionButtonStyle}" Padding="10,8"
                                     HorizontalAlignment="Stretch" Margin="0,0,0,10">
-                                <TextBlock Text="Автоматичний вибір планувань для решти плям" TextWrapping="Wrap" TextAlignment="Center" />
+                                <TextBlock Text="Автоматичний вибір планувань для решти плям" Style="{StaticResource ButtonWrapTextStyle}" />
                             </Button>
-                            <Button x:Name="AutoPickChosenButton" Style="{StaticResource FlashActionButtonStyle}" Padding="10,8"
+                            <Button x:Name="AutoPickChosenButton" Style="{StaticResource SchemeActionButtonStyle}" Padding="10,8"
                                     HorizontalAlignment="Stretch" Margin="0,0,0,10" Visibility="Collapsed">
-                                <TextBlock Text="Автоматичний вибір планувань" TextWrapping="Wrap" TextAlignment="Center" />
+                                <TextBlock Text="Автоматичний вибір планувань" Style="{StaticResource ButtonWrapTextStyle}" />
                             </Button>
-                            <Button x:Name="SelectTypeButton" Style="{StaticResource FlashActionButtonStyle}" Padding="10,8"
+                            <Button x:Name="SelectTypeButton" Style="{StaticResource SchemeActionButtonStyle}" Padding="10,8"
                                     HorizontalAlignment="Stretch" Margin="0,0,0,10" Visibility="Collapsed">
-                                <TextBlock Text="Вибрати решту плям цього типу" TextWrapping="Wrap" TextAlignment="Center" />
+                                <TextBlock Text="Вибрати решту плям цього типу" Style="{StaticResource ButtonWrapTextStyle}" />
                             </Button>
-                            <Button x:Name="ClearChoiceButton" Style="{StaticResource FlashActionButtonStyle}" Padding="10,8"
+                            <Button x:Name="NoLayoutButton" Style="{StaticResource SchemeActionButtonStyle}" Padding="10,8"
                                     HorizontalAlignment="Stretch" Margin="0,0,0,10" Visibility="Collapsed">
-                                <TextBlock Text="Очистити" TextWrapping="Wrap" TextAlignment="Center" />
+                                <TextBlock Text="Відсутні підходящі планування" Style="{StaticResource ButtonWrapTextStyle}" />
+                            </Button>
+                            <Button x:Name="ClearChoiceButton" Style="{StaticResource SchemeActionButtonStyle}" Padding="10,8"
+                                    HorizontalAlignment="Stretch" Margin="0,0,0,10" Visibility="Collapsed">
+                                <TextBlock Text="Очистити" Style="{StaticResource ButtonWrapTextStyle}" />
                             </Button>
                             <!-- Shown when no button is: nothing is left to choose. -->
                             <TextBlock x:Name="SchemeSideEmpty" Text="Всі плями вже розплановані" Style="{StaticResource BodyTextStyle}" Visibility="Collapsed" />
                         </StackPanel>
-                        <Border x:Name="SchemeDividerRight" Grid.Column="3" Width="1" Background="#C8CBCF" Margin="16,0,0,0" />
-                        <StackPanel x:Name="SchemeTypesPanel" Grid.Column="4" Width="170" HorizontalAlignment="Left" VerticalAlignment="Top" Margin="16,0,0,0" Visibility="Collapsed">
+                        <Border x:Name="SchemeDividerRight" Grid.Column="3" Width="1" Background="#C8CBCF" />
+                        <StackPanel x:Name="SchemeTypesPanel" Grid.Column="4" VerticalAlignment="Top" Margin="12,0,12,0" Visibility="Collapsed">
                             <TextBlock Text="Квартири за типами:" Style="{StaticResource ColumnSubtitleStyle}" Margin="0,0,0,12" />
                             <ItemsControl x:Name="SchemeTypesList" />
                         </StackPanel>
@@ -1156,13 +1251,33 @@
             </StackPanel>
 
             </Expander>
+            <!-- "3. Створення групи поверху" is in the window only once every footprint of the floor has its apartment placed (`_show_floor_group_row`);
+                 the window then opens it by itself. The button ungroups the apartments and the stair/lift cores of the floor and groups them again as ONE group. -->
+            <Border x:Name="StageDivider3" Height="1" Background="#C8CBCF" Margin="0,22,0,22" Visibility="Collapsed" />
+            <Expander x:Name="FloorGroupExpander" Style="{StaticResource SectionExpanderStyle}" IsExpanded="False" Visibility="Collapsed">
+                <Expander.Header>
+                    <StackPanel>
+                        <TextBlock Text="3. Створення групи поверху" Style="{StaticResource ColumnTitleStyle}" />
+                        <TextBlock x:Name="FloorGroupSubtitle" Text="Підтвердьте вибрані планування для створення однієї групи поверху, якщо ж ви хочете змінити планування квартири, поверніться назад на другий пункт." TextWrapping="Wrap" Style="{StaticResource ColumnSubtitleStyle}" Margin="0,9,0,0" />
+                    </StackPanel>
+                </Expander.Header>
+            <StackPanel Margin="18,6,0,24">
+                <Button x:Name="CreateFloorGroupButton" Content="Створення групи поверху"
+                        Style="{StaticResource FlashActionButtonStyle}"
+                        Padding="18,9" Margin="0,14,0,0" HorizontalAlignment="Left" />
+                <!-- Takes the place of the button above while the floor's group exists (`_sync_floor_group_buttons`). -->
+                <Button x:Name="RecalculateAreasButton" Content="Перерахування площ приміщень"
+                        Style="{StaticResource FlashActionButtonStyle}" Visibility="Collapsed"
+                        Padding="18,9" Margin="0,14,0,0" HorizontalAlignment="Left" />
+            </StackPanel>
+            </Expander>
             <!-- The geometry edits no longer have a stage of their own: they run by themselves right after a floor is laid out
                  (`_run_geometry_after_floor`). The elements stay (hidden) because the code still reads them. -->
             <Border Height="1" Background="#C8CBCF" Margin="0,22,0,22" Visibility="Collapsed" />
             <Expander x:Name="GeometryExpander" Style="{StaticResource SectionExpanderStyle}" IsExpanded="False" Visibility="Collapsed">
                 <Expander.Header>
                     <StackPanel>
-                        <TextBlock Text="3. Редагування геометрії" Style="{StaticResource ColumnTitleStyle}" />
+                        <TextBlock Text="4. Редагування геометрії" Style="{StaticResource ColumnTitleStyle}" />
                         <TextBlock Text="Дотягнення геометрії квартири до меж плями" TextWrapping="Wrap" Style="{StaticResource ColumnSubtitleStyle}" Margin="0,9,0,0" />
                     </StackPanel>
                 </Expander.Header>
@@ -1214,7 +1329,7 @@
         </ScrollViewer>
         <!-- In the top right corner of the tab: opens the "Банк квартир" tab. -->
         <Button x:Name="OpenBankButton" Grid.Row="0" Content="Ознайомитись з банком квартир"
-                Style="{StaticResource ChooseTextButtonStyle}" Foreground="#171C21" FontSize="12" Padding="8,5"
+                Style="{StaticResource ChooseTextButtonStyle}" Foreground="#171C21" FontSize="13.5" Padding="8,5"
                 shell:WindowChrome.IsHitTestVisibleInChrome="True"
                 HorizontalAlignment="Right" VerticalAlignment="Top" Margin="0,8,26,0" />
         <!-- Bottom left: the manual (opens in the browser; wired in `_wire_manual_link`). -->

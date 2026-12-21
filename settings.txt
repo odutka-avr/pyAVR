@@ -1,0 +1,14 @@
+# Налаштування плагіна Froglet. Один параметр у рядку: ключ = значення.
+# Рядки, що починаються з #, ігноруються. Файл читається щоразу, перезапуск Revit не потрібен.
+
+# Адреса бекенду (без /api). За замовчуванням - поточний сервер.
+backend_url = http://10.10.120.247:30001
+
+# Токен доступу до бекенду. Має збігатися зі змінною оточення FROGLET_TOKEN на сервері.
+backend_token = mNL4BiekdmaE1BoL6pcb8Vmc0HbHspvI
+
+# Тека з банком квартир (.rvt, .png, .json кожної квартири).
+apartments_pool = \\10.10.120.241\RnD\01_Generative Design\Projects\Froglet apartments\Apartments pool
+
+# Тека зі сходово-ліфтовими вузлами (.rvt).
+stairs_folder = \\10.10.120.241\RnD\01_Generative Design\Projects\Froglet apartments\Stairs

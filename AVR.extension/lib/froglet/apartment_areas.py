@@ -142,17 +142,20 @@ def _integer(parameter):
 
 
 def _set(parameter, value, how):
-    """Write `value` (metres² for "area") into the parameter, whatever way Revit stores it."""
+    """Write `value` (metres² for "area") into the parameter, whatever way Revit stores it. A parameter that holds the
+    value already is not touched (Revit objects to changes of grouped rooms, so there are as few as possible)."""
     from Autodesk.Revit.DB import StorageType
     storage = parameter.StorageType
     if storage == StorageType.String:
-        return parameter.Set(unicode_text(value))
+        wanted = unicode_text(value)
+        return parameter.AsString() == wanted or parameter.Set(wanted)
     if storage == StorageType.Integer:
-        return parameter.Set(int(round(value)))
+        wanted = int(round(value))
+        return (parameter.HasValue and parameter.AsInteger() == wanted) or parameter.Set(wanted)
     if storage == StorageType.Double:
-        if how == "area":
-            return parameter.Set(value / M2_PER_FT2)        # internal units: feet²
-        return parameter.Set(float(value))
+        # (areas: internal units, feet²)
+        wanted = value / M2_PER_FT2 if how == "area" else float(value)
+        return (parameter.HasValue and abs(parameter.AsDouble() - wanted) < 1e-6) or parameter.Set(wanted)
     return False
 
 
@@ -276,6 +279,63 @@ def run(uiapp, document, group_ids=None):
     if group_ids is not None:
         wanted = room_ids_of_groups(document, group_ids)
         pairs = [(room, record) for room, record in pairs if record["id"] in wanted]
+    return _compute_and_write(document, pairs, label, renumbered)
+
+
+def run_on_rooms(uiapp, document, room_numbers):
+    """«Квартирографія» for rooms that are no longer in the apartments' groups (the floor's group is being made): `room_numbers`
+    {room id (int): the apartment's number} - the numbers are written first, then the areas. Returns {"label", "done", "message"}."""
+    from Autodesk.Revit.DB import ElementId, Transaction
+
+    label = u"Квартирографія"
+    renumbered = u""
+    transaction = Transaction(document, u"Apartment numbers")
+    transaction.Start()
+    try:
+        changed = 0
+        for room_id, number in room_numbers.items():
+            room = document.GetElement(ElementId(int(room_id)))
+            if room is None or not room.IsValidObject:
+                continue
+            parameter = room.LookupParameter(PARAM_NUMBER)
+            if parameter is not None and not parameter.IsReadOnly and parameter.AsString() != number:
+                parameter.Set(number)
+                changed += 1
+        transaction.Commit()
+    except Exception:
+        if transaction.HasStarted() and not transaction.HasEnded():
+            transaction.RollBack()
+        raise
+    if changed:
+        renumbered = u" Номери квартир зроблено різними: змінено кімнат {}.".format(changed)
+    wanted = set(int(room_id) for room_id in room_numbers)
+    pairs = [(room, record) for room, record in read_rooms(document) if record["id"] in wanted]
+    return _compute_and_write(document, pairs, label, renumbered)
+
+
+def _write(room, record, item, skipped):
+    """The computed values of one room into its parameters; `skipped` counts what could not be written."""
+    for name, key, how in _WRITES:
+        # (the graph writes the number of rooms only into the rooms whose type is not 0 - the common ones)
+        if key == "rooms" and record["type"] == 0:
+            continue
+        parameter = room.LookupParameter(name)
+        if parameter is None or parameter.IsReadOnly:
+            skipped[name] = skipped.get(name, 0) + 1
+            continue
+        _set(parameter, item[key], how)
+
+
+def _skipped_text(skipped):
+    if not skipped:
+        return u""
+    return u" Не вдалося записати: {}.".format(
+        u", ".join(u"{} - у {} кімнатах".format(name, count) for name, count in sorted(skipped.items())))
+
+
+def _compute_and_write(document, pairs, label, renumbered):
+    from Autodesk.Revit.DB import Transaction
+
     results = compute([record for _room, record in pairs])
     by_id = dict((item["id"], item) for item in results)
     if not by_id:
@@ -290,12 +350,7 @@ def run(uiapp, document, group_ids=None):
             item = by_id.get(record["id"])
             if item is None:
                 continue
-            for name, key, how in _WRITES:
-                parameter = room.LookupParameter(name)
-                if parameter is None or parameter.IsReadOnly:
-                    skipped[name] = skipped.get(name, 0) + 1
-                    continue
-                _set(parameter, item[key], how)
+            _write(room, record, item, skipped)
             written += 1
         transaction.Commit()
     except Exception:
@@ -305,7 +360,85 @@ def run(uiapp, document, group_ids=None):
 
     message = u"«{}»: оновлено кімнат {}, квартир {}.".format(
         label, written, len(set(item["index"].rsplit(u"_", 1)[0] for item in results)))
-    if skipped:
-        message += u" Не вдалося записати: {}.".format(
-            u", ".join(u"{} - у {} кімнатах".format(name, count) for name, count in sorted(skipped.items())))
-    return {"label": label, "done": True, "message": message + renumbered}
+    return {"label": label, "done": True, "message": message + _skipped_text(skipped) + renumbered}
+
+
+def compute_by_level(records):
+    """`compute` for each level on its own: records [as for compute, plus "level"]. A copied floor carries the same
+    apartment numbers as the original - summed over the whole model (as the graph does) its areas would be added up."""
+    levels = {}
+    for record in records:
+        levels.setdefault(record.get("level"), []).append(record)
+    results = []
+    for level in sorted(levels, key=lambda value: (value is None, value or 0)):
+        results.extend(compute(levels[level]))
+    return results
+
+
+def _stop_on_errors(transaction, errors):
+    """Warnings are removed; an error rolls everything back and its text goes into `errors`. (Not the silent handling of
+    the placement: that takes Revit's default resolution, which for an error about a group can be to ungroup it.)"""
+    from Autodesk.Revit.DB import FailureProcessingResult, FailureSeverity, IFailuresPreprocessor
+
+    class _Handler(IFailuresPreprocessor):
+        def PreprocessFailures(self, accessor):
+            found = []
+            for failure in accessor.GetFailureMessages():
+                if failure.GetSeverity() == FailureSeverity.Warning:
+                    accessor.DeleteWarning(failure)
+                else:
+                    found.append(failure.GetDescriptionText())
+            if found:
+                errors.extend(found)
+                return FailureProcessingResult.ProceedWithRollBack
+            return FailureProcessingResult.Continue
+
+    options = transaction.GetFailureHandlingOptions()
+    options.SetFailuresPreprocessor(_Handler())
+    options.SetClearAfterRollback(True)
+    transaction.SetFailureHandlingOptions(options)
+
+
+def recalculate(document):
+    """«Перерахування площ приміщень»: what the Dynamo graph does, over every room of the model. The apartments' numbers are
+    read as they are - nothing is renumbered. Returns {"done", "message"}."""
+    from Autodesk.Revit.DB import Transaction, TransactionStatus
+
+    label = u"Перерахування площ"
+    pairs = read_rooms(document)
+    for room, record in pairs:
+        try:
+            record["level"] = room.LevelId.IntegerValue
+        except Exception:
+            record["level"] = None
+    by_id = dict((item["id"], item) for item in compute_by_level([record for _room, record in pairs]))
+    if not by_id:
+        return {"done": False, "message": u"«{}»: немає кімнат із номером квартири й типом приміщення.".format(label)}
+    # A room with a number but no area (not enclosed, or a second room in one region) is left out of the sums: said aloud.
+    empty = len([1 for _room, record in pairs if record["number"] and not record["area_ft2"]])
+
+    written, skipped, errors, apartments = 0, {}, [], set()
+    transaction = Transaction(document, u"Froglet: площі приміщень")
+    transaction.Start()
+    try:
+        _stop_on_errors(transaction, errors)
+        for room, record in pairs:
+            item = by_id.get(record["id"])
+            if item is None:
+                continue
+            _write(room, record, item, skipped)
+            apartments.add((record["level"], record["number"]))
+            written += 1
+        status = transaction.Commit()
+    except Exception:
+        if transaction.HasStarted() and not transaction.HasEnded():
+            transaction.RollBack()
+        raise
+    if errors or status != TransactionStatus.Committed:
+        return {"done": False, "message": u"«{}»: Revit не дав записати площі, нічого не змінено. {}".format(
+            label, u" ".join(sorted(set(errors))))}
+
+    message = u"«{}»: перераховано кімнат {}, квартир {}.".format(label, written, len(apartments))
+    if empty:
+        message += u" УВАГА: кімнат з номером квартири, але без площі (не замкнені): {}.".format(empty)
+    return {"done": True, "message": message + _skipped_text(skipped)}

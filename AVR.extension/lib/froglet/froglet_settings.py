@@ -3,12 +3,17 @@
 
 One setting per line, `key = value`; empty lines and lines that start with # are ignored. The file is read at
 every call (a change needs no restart of Revit). Keys: backend_url, backend_token, apartments_pool, stairs_folder.
+
+settings.local.txt next to it (same format, kept out of git) holds what is different on THIS computer and is read over
+settings.txt: e.g. a backend running on this computer (`backend_url = http://127.0.0.1:8765`, `backend_token =`) while
+the shared settings.txt points to the server.
 """
 
 import io
 import os
 
 SETTINGS_PATH = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "settings.txt")
+LOCAL_SETTINGS_NAME = "settings.local.txt"
 
 
 def _decode(raw):
@@ -31,10 +36,10 @@ def _decode(raw):
     return raw.decode("latin-1")
 
 
-def _read():
+def _read_file(path):
     values = {}
     try:
-        with io.open(SETTINGS_PATH, "rb") as handle:
+        with io.open(path, "rb") as handle:
             text = _decode(handle.read())
     except (IOError, OSError):
         return values
@@ -44,6 +49,12 @@ def _read():
             continue
         key, value = line.split(u"=", 1)
         values[key.strip()] = value.strip()
+    return values
+
+
+def _read():
+    values = _read_file(SETTINGS_PATH)
+    values.update(_read_file(os.path.join(os.path.dirname(SETTINGS_PATH), LOCAL_SETTINGS_NAME)))       # (this computer's own)
     return values
 
 

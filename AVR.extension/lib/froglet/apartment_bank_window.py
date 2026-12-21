@@ -1,4 +1,4 @@
-# -*- coding: utf-8 -*-
+﻿# -*- coding: utf-8 -*-
 """
 DKUI Apartment Selector (pyRevit port) - shared window-launching module.
 
@@ -30,33 +30,21 @@ import traceback
 from Autodesk.Revit.UI import ExternalEvent, IExternalEventHandler
 
 _LIB_DIR = os.path.dirname(__file__)
-_EXTENSION_DIR = os.path.dirname(_LIB_DIR)
+if _LIB_DIR not in sys.path:
+    sys.path.append(_LIB_DIR)
+
+import froglet_paths  # noqa: E402
 
 # ui.xaml and icon.png live under this pushbutton's own folder - that's
-# still the canonical location for those assets, this module just knows
-# how to find them.
-def _tab_dir(extension_dir):
-    """The extension's one "*.tab" folder (its name differs between the two plugins - "Froglet розробка.tab" and
-    "Froglet.tab" - so that pyRevit shows them as two tabs)."""
-    for name in sorted(os.listdir(extension_dir)):
-        if name.endswith(".tab") and os.path.isdir(os.path.join(extension_dir, name)):
-            return os.path.join(extension_dir, name)
-    return os.path.join(extension_dir, "Froglet.tab")
-
-
-BUNDLE_DIR = os.path.join(
-    _tab_dir(_EXTENSION_DIR),
-    "Вибір планування.panel",
-    "Froglet.pushbutton",
-)
+# still the canonical location for those assets. Which tab and panel the folder is in (the two plugins' tabs and the
+# extension Froglet may be built into all name them differently) is found by froglet_paths, not assumed.
+BUNDLE_DIR = froglet_paths.bundle_dir(_LIB_DIR)
 
 LIB_DIR = os.path.join(BUNDLE_DIR, "lib")
 
 # The footprint picker (Revit PickObject flow) lives in its own folder,
 # renamed off ".pushbutton" so pyRevit does not show it as a ribbon item.
-_FOOTPRINT_PICKER_PATH = os.path.join(
-    os.path.dirname(BUNDLE_DIR), "Вибір плями квартири._impl", "script.py"
-)
+_FOOTPRINT_PICKER_PATH = froglet_paths.picker_script(_LIB_DIR)
 
 CONFIG_DIR = os.path.join(
     os.environ.get("APPDATA") or os.path.expanduser("~"), "DKUI"
@@ -393,11 +381,98 @@ def _run_footprint_pick(uiapp):
     picker.pick_apartment_footprint()
 
 
-def _run_floor_plan_creation(uiapp):
+def _run_floor_plan_creation(uiapp, progress=None, prepare=None, picking=None):
     """ExternalEvent callback for "Вибір поверху та плям квартир"."""
     import floor_plan_creation
 
-    floor_plan_creation.create_typical_floor_plan(uiapp)
+    floor_plan_creation.create_typical_floor_plan(uiapp, progress, prepare, picking)
+
+
+def _show_confirm_roofs(window, uiapp, shown):
+    """"Підтвердити вибір квартир" beside the button of the floor: there while Revit waits for its "Finish"."""
+    from System.Windows import Visibility
+
+    if shown:
+        window._revit_handle = uiapp.MainWindowHandle.ToInt64()
+    window.ConfirmRoofsButton.Visibility = Visibility.Visible if shown else Visibility.Collapsed
+
+
+class _PlanCard(object):
+    """The ONE "Work in Frogress" card of a new plan: up from the moment the user has chosen the footprints until the plan
+    is prepared (outlines fixed, plan turned, floor layout started, plans picked)."""
+
+    def __init__(self):
+        self._card = None
+        self._shown = False
+
+    def step(self, share):
+        """`share` of the preparation is done; the first call puts the card up. False once the x was pressed."""
+        if self._card is None:
+            self._card = _card()
+            self._shown = _card_start(self._card)
+        if not self._shown:
+            return True
+        if self._card.cancel_requested:
+            return False
+        self._card.blink(share)
+        return True
+
+    def down(self):
+        if self._shown:
+            self._shown = False
+            self._card.stop()
+
+
+def _prepare_floor_plan(window, uiapp, view, plan_card):
+    """The rest of a new plan's preparation, in the same run and under the same card: the footprints are read, the floor
+    layout starts and its plans are picked (left to the events they would each come later, under a card of their own).
+    The card is down when this returns. Never raises."""
+    try:
+        uidoc = uiapp.ActiveUIDocument
+        if uidoc is None or uidoc.ActiveView is None or uidoc.ActiveView.Id != view.Id:
+            return
+        view_id = int(view.Id.Value) if hasattr(view.Id, "Value") else int(view.Id.IntegerValue)
+
+        plan_card.step(0.5)
+        _refresh_available_groups(window, uiapp)
+
+        view_items = getattr(window, "_view_items", None)
+        occupied = getattr(window, "_occupied", None)
+        if not view_items or view_items[0] != view_id or not occupied or occupied[0] != view_id:
+            return
+        done = set(occupied[1]) | _skipped_ids(window, view_id)
+        if not any(item["id"] not in done for item in view_items[1]):
+            return                      # (no free footprint: there is no layout to start)
+
+        picked_views = getattr(window, "_auto_picked_views", None)
+        if picked_views is None:
+            picked_views = window._auto_picked_views = set()
+        pick = view_id not in picked_views
+        picked_views.add(view_id)       # (so the layout does not raise the automatic pick: it is run here)
+
+        plan_card.step(0.55)
+        _start_floor_layout(window, uiapp)
+        floor = getattr(window, "_floor", None)
+        if not floor or floor["viewId"] != view_id:
+            picked_views.discard(view_id)
+            return
+
+        if pick:
+            if not plan_card.step(0.6):
+                window.StatusText.Text = u"Автоматичний підбір планувань скасовано."
+                return
+            window._auto_scope = "all"
+            window._auto_silent = True
+            _auto_pick_floor_plans_now(window, uiapp, lambda share: plan_card.step(0.6 + 0.4 * share))
+        plan_card.step(1.0)
+    except Exception:
+        _debug_log(u"DKUI: підготовку плану поверху не завершено:\n```\n{}\n```".format(traceback.format_exc()))
+        try:
+            window.StatusText.Text = u"Підготовку плану поверху не завершено (докладніше в журналі)."
+        except Exception:
+            pass
+    finally:
+        plan_card.down()
 
 
 def _refresh_created_views(window, uiapp):
@@ -417,12 +492,13 @@ def _set_groups_message(window, text):
     window.AvailableGroupsList.Items.Clear()
     window._schema = {}
     window._footprint_group = {}
-    _align_scheme_buttons(window, 0.0)
+    _align_scheme_buttons(window)
     try:
         from System.Windows import Visibility as _Visibility
 
         window.SelectTypeButton.Visibility = _Visibility.Collapsed
         window.AutoPickChosenButton.Visibility = _Visibility.Collapsed
+        window.NoLayoutButton.Visibility = _Visibility.Collapsed
         window.ClearChoiceButton.Visibility = _Visibility.Collapsed
         window.SchemeTypesList.Items.Clear()
         window._type_lines = {}
@@ -529,6 +605,29 @@ def _compute_occupied(document, items, view=None):
     return occupied
 
 
+def _sync_footprint_dimensions(window, document, view, view_id, occupied):
+    """A footprint's sizes go when an apartment is placed on it and come back when that apartment is deleted. Only when the
+    set of occupied footprints changed since the plan was last looked at: a size the user removed by hand stays removed
+    otherwise. The first look at a plan only restores when something on it is occupied or still has its sizes (a plan that
+    never had them is not given any). Never raises. Runs in an API context."""
+    try:
+        import footprint_dimensions
+
+        seen = getattr(window, "_dimensions_occupied", None)
+        if seen is None:
+            seen = window._dimensions_occupied = {}
+        key = (document.Title, view_id)
+        previous = seen.get(key)
+        if previous is not None and previous == occupied:
+            return
+        restore = (previous is not None or bool(occupied)
+                   or bool(footprint_dimensions.footprint_dimensions_of(document, view)))
+        footprint_dimensions.sync(document, view, set(occupied), restore=restore)
+        seen[key] = set(occupied)
+    except Exception:
+        _debug_log(u"DKUI: розміри плям не оновлено:\n```\n{}\n```".format(traceback.format_exc()))
+
+
 def _occupancy_changed(window, uiapp):
     """API-context handler: an apartment group was added/deleted/moved, so
     re-check which footprints have apartments on them and update the list and
@@ -546,6 +645,15 @@ def _occupancy_changed(window, uiapp):
     occupied = _compute_occupied(uidoc.Document, view_items[1], view)
     previous = getattr(window, "_occupied", None)
     if previous and previous[0] == view_id and previous[1] == occupied:
+        # The same footprints are occupied, but what the plan shows of them may be stale (a roof left green after the apartment
+        # was placed): the look of the footprints is put on again.
+        # (an undone floor group leaves the same footprints occupied, but the third row's button must change back)
+        _sync_floor_group_buttons(window, uidoc.Document, view)
+        try:
+            getattr(window, "_roof_shown", {}).pop(view_id, None)
+            _sync_floor_colors(window, uiapp, None)
+        except Exception:
+            pass
         return
 
     _refresh_available_groups(window, uiapp, items=view_items[1])
@@ -571,6 +679,148 @@ def _document_change_touches_groups(args):
             except Exception:
                 continue
     return False
+
+
+def _id_value(element_id):
+    return int(element_id.Value) if hasattr(element_id, "Value") else int(element_id.IntegerValue)
+
+
+def _document_change_touches_roofs(args, known_roof_ids):
+    """True if a DocumentChanged event added, modified or deleted a roof - an apartment footprint, a МЗК area or a stair/lift
+    node. `known_roof_ids` (the roofs seen so far; the new ones are added to it) tells which deleted ids were roofs."""
+    from Autodesk.Revit.DB import RoofBase
+
+    try:        # Froglet's own painting of the footprints changes how they look, not what they are
+        names = list(args.GetTransactionNames())
+        if names and all(name == u"Froglet: плями поверху" for name in names):
+            return False
+    except Exception:
+        pass
+
+    document = args.GetDocument()
+    touched = False
+    for id_list in (args.GetAddedElementIds(), args.GetModifiedElementIds()):
+        for element_id in id_list:
+            try:
+                if isinstance(document.GetElement(element_id), RoofBase):
+                    known_roof_ids.add(_id_value(element_id))
+                    touched = True
+            except Exception:
+                continue
+    for element_id in args.GetDeletedElementIds():
+        if _id_value(element_id) in known_roof_ids:
+            touched = True
+    return touched
+
+
+def _read_footprints(window, uiapp, view, view_id):
+    """The view's footprints from Revit, remembering which state of the roofs was read (see _footprints_outdated)."""
+    import apartment_groups
+
+    revision = getattr(window, "_roof_revision", 0)
+    items = apartment_groups.collect_footprints(uiapp, view)
+    read = getattr(window, "_read_revisions", None)
+    if read is None:
+        read = window._read_revisions = {}
+    read[view_id] = revision
+    try:
+        from Autodesk.Revit.DB import BuiltInCategory, FilteredElementCollector
+
+        window._known_roof_ids = set(
+            _id_value(element_id) for element_id in FilteredElementCollector(view.Document)
+            .OfCategory(BuiltInCategory.OST_Roofs).WhereElementIsNotElementType().ToElementIds()
+        )
+    except Exception:
+        _debug_log(u"DKUI: дахи не перелічено:\n```\n{}\n```".format(traceback.format_exc()))
+    return items
+
+
+def _footprints_outdated(window, view_id):
+    """A roof was added, edited or deleted since the footprints of this view were read: what the window keeps is old."""
+    read = getattr(window, "_read_revisions", None) or {}
+    return view_id in read and read[view_id] != getattr(window, "_roof_revision", 0)
+
+
+def _footprints_signature(items, lines):
+    """What the window shows of the footprints and of the floor's МЗК / stair lines - to tell whether a new read differs."""
+    return (
+        [(item["id"], item["type"], item["window"], item["added"], item["area"], tuple(item["dims"]),
+          [tuple(point) for point in item.get("footprint") or []]) for item in items],
+        lines,
+    )
+
+
+def _floor_info(items):
+    return dict(
+        (item["id"], {
+            "type": item["type"], "area": item["area"], "dims": item["dims"],
+            "window": item["window"], "added": item["added"],
+            "id": item["id"], "footprint": item.get("footprint"),
+        })
+        for item in items
+    )
+
+
+def _floor_order(document, view, items, open_ids):
+    """Placement order: the footprints next to a сходово-ліфтовий вузол first, then outwards through their neighbours."""
+    try:
+        import placement_order
+
+        return placement_order.order_footprints(items, open_ids, placement_order.stair_core_polygons(document, view))
+    except Exception:
+        logger.warning("DKUI: порядок розміщення не визначено: %s", traceback.format_exc())
+        return []
+
+
+def _adopt_footprints(window, uiapp, view, view_id, items):
+    """The roofs changed and the footprints were read again: what the floor layout kept of the old ones is replaced."""
+    window._placement_cache = {}
+    window._view_items = (view_id, items)
+    floor = getattr(window, "_floor", None)
+    if not floor or floor["viewId"] != view_id:
+        return
+    floor["items"] = items
+    floor["info"] = _floor_info(items)
+    floor["order"] = _floor_order(view.Document, view, items, set(floor["footprints"]))
+    # "Запустити" places by the calculation kept with every confirmed footprint: it is made again.
+    confirmed = sorted(_real_assigned(floor))
+    if confirmed:
+        try:
+            for placement in _placements_cached(window, uiapp, view, confirmed):
+                floor["assigned"][placement["roofId"]]["placement"] = placement
+        except Exception:
+            _debug_log(u"DKUI: розрахунки підтверджених плям не оновлено:\n```\n{}\n```".format(traceback.format_exc()))
+
+
+def _roofs_changed(window, uiapp):
+    """API-context handler: a roof was added, edited or deleted. The footprints are read again; the list and the scheme are
+    rebuilt only when what they show differs."""
+    uidoc = uiapp.ActiveUIDocument
+    view_items = getattr(window, "_view_items", None)
+    if uidoc is None or not view_items:
+        return
+    view = uidoc.ActiveView
+    view_id = _id_value(view.Id)
+    if view_id != view_items[0] or not _footprints_outdated(window, view_id):
+        return
+    try:
+        items = _read_footprints(window, uiapp, view, view_id)
+        drawn = getattr(window, "_drawn_signature", None)
+        if drawn == (view_id, _footprints_signature(items, _read_scheme_lines(uidoc.Document, view))):
+            window._placement_cache = {}
+            return
+        _adopt_footprints(window, uiapp, view, view_id, items)
+        _refresh_available_groups(window, uiapp, items=items)
+        # The footprints that stayed chosen: the bank's filters follow their new values.
+        chosen = getattr(window, "_chosen_ids", None) or ()
+        members = [item for item in items if item["id"] in chosen]
+        if members:
+            _defer_footprint_payload(window, _payload_from_members(
+                members, members[0]["window"], members[0]["added"], _selected_group["placements"]))
+            if window.MainTabControl.SelectedItem is window.BankTabItem:
+                _flush_footprint_payload(window)
+    except Exception:
+        _debug_log(u"DKUI: плями не перечитано після зміни дахів:\n```\n{}\n```".format(traceback.format_exc()))
 
 
 def _sync_floor_footprints(window, view_id, items, occupied):
@@ -640,6 +890,10 @@ def _refresh_available_groups(window, uiapp, items=None):
     view = uidoc.ActiveView if uidoc is not None else None
     window._placement_cache = {}            # (the plan may have changed: the placements are read again when asked for)
     window._scheme_choice = None
+    # What is chosen now stays chosen through the rebuild of the scheme (a change of the bank's parameters, a look at another tab, a
+    # view change that comes back): it is put back at the end (_restore_choice) - for the footprints that are still there and free.
+    kept_choice = set(getattr(window, "_chosen_ids", None) or ())
+    kept_number = getattr(window, "_chosen_group_number", None)
 
     created = view is not None and created_views.is_created(uidoc.Document, view)
 
@@ -658,19 +912,30 @@ def _refresh_available_groups(window, uiapp, items=None):
     if floor and floor["viewId"] == view_id:
         items = floor["items"]
 
-    if items is None:
-        items = apartment_groups.collect_footprints(uiapp, view)
+    # (kept footprints are not used once a roof has changed - a МЗК area added after the plan was made changes them)
+    if _footprints_outdated(window, view_id):
+        items = _read_footprints(window, uiapp, view, view_id)
+        _adopt_footprints(window, uiapp, view, view_id, items)
+    elif items is None:
+        items = _read_footprints(window, uiapp, view, view_id)
 
     # Footprints with apartments already placed on them: out of the list and
     # 90 % transparent in the view.
     occupied = _compute_occupied(uidoc.Document, items, view)
     window._view_items = (view_id, items)
     window._occupied = (view_id, occupied)
+    _sync_footprint_dimensions(window, uidoc.Document, view, view_id, occupied)
+    # The footprints marked "Відсутні підходящі планування" (one that got an apartment placed meanwhile is not one any more):
+    # done for the stage and for the automatic start of the layout, like the occupied ones.
+    skipped = _skipped_ids(window, view_id)
+    skipped &= set(item["id"] for item in items if item["id"] not in occupied)
+    done = occupied | skipped
     _sync_floor_footprints(window, view_id, items, occupied)
-    _follow_stage(window, True, [item["id"] for item in items], occupied)
-    _auto_start_floor_layout(window, view, items, occupied)
+    _follow_stage(window, True, [item["id"] for item in items], done)
+    _sync_floor_group_buttons(window, uidoc.Document, view)
+    _auto_start_floor_layout(window, view, items, done)
 
-    visible_items = [item for item in items if item["id"] not in occupied]
+    visible_items = [item for item in items if item["id"] not in done]
     floor_filtered = bool(floor) and floor["viewId"] == view_id
     if floor_filtered:
         visible_items = [item for item in visible_items if item["id"] not in floor["assigned"]]
@@ -696,14 +961,64 @@ def _refresh_available_groups(window, uiapp, items=None):
         window._groups_data = []
         return
     assigned = dict(floor["assigned"]) if floor_filtered else {}
+    for roof_id in skipped:                       # (with the floor-layout mode off they stand on the scheme, too)
+        assigned.setdefault(roof_id, _no_layout_entry())
     mzk, cores = _read_scheme_lines(uidoc.Document, view)
-    _draw_scheme(window, items, occupied, assigned, mzk, cores, groups)
+    window._drawn_signature = (view_id, _footprints_signature(items, (mzk, cores)))
+    # The scheme is turned like the plan view of Revit (the project's Angle to True North in a True North view).
+    try:
+        import view_rotation
+
+        turn = view_rotation.view_screen_angle(uidoc.Document, view)
+    except Exception:
+        turn = 0.0
+    _draw_scheme(window, items, occupied, assigned, mzk, cores, groups, rotation=turn)
+    if kept_choice:
+        try:
+            _restore_choice(window, uiapp, view, kept_choice, kept_number, items, occupied)
+        except Exception:
+            _debug_log(u"DKUI: вибір плями не повернуто після оновлення:\n```\n{}\n```".format(traceback.format_exc()))
+
+
+def _restore_choice(window, uiapp, view, kept, kept_number, items, occupied):
+    """Put the choice of footprints back after the scheme was rebuilt: the footprints that are still on the view and have no apartment
+    placed on them stay chosen (their placements are read again, they are black on the scheme, blue in Revit and selected there)."""
+    from System.Collections.Generic import List
+    from Autodesk.Revit.DB import ElementId
+
+    known = set(item["id"] for item in items)
+    ids = sorted(roof_id for roof_id in kept if roof_id in known and roof_id not in occupied)
+    if not ids:
+        return
+    floor = getattr(window, "_floor", None)
+    if floor and floor["viewId"] == getattr(window, "_view_items", (None,))[0]:
+        ids = [roof_id for roof_id in ids if roof_id in floor["footprints"]]
+        if not ids:
+            return
+
+    numbers = set(getattr(window, "_footprint_group", {}).get(roof_id) for roof_id in ids)
+    window._chosen_ids = set(ids)
+    window._chosen_group_number = list(numbers)[0] if kept_number and len(numbers) == 1 and None not in numbers else None
+    _selected_group["placements"] = _placements_cached(window, uiapp, view, ids)
+
+    uidoc = uiapp.ActiveUIDocument
+    try:
+        element_ids = List[ElementId]()
+        for roof_id in ids:
+            element_ids.Add(ElementId(roof_id))
+        uidoc.Selection.SetElementIds(element_ids)
+        _remember_selection(window, uidoc)
+    except Exception:
+        pass
+    _paint_schema_choice(window, ids)
+    _sync_floor_colors(window, uiapp, ids)
 
 
 # ============================================================
-# The scheme of the active floor (floor_scheme.py) instead of the list of groups: every footprint is a polygon with its type,
-# its area and its nominal sizes; a click chooses its footprint (Ctrl toggles it, Shift adds it, a double click chooses
-# the whole group of apartments that suit each other), exactly as the lines of the list did.
+# The scheme of the active floor (floor_scheme.py) instead of the list of groups: every footprint is a polygon with its type
+# and its area. A click chooses a footprint (the next one takes it off); drawing over several with the left button held -
+# starting on one or in the blank margin around the plan - chooses them all: free ones of one group, or ones that have
+# their layout confirmed (floor_scheme.Stroke).
 # window._schema = {footprint id: (polygon, [texts], fill brush, text brush)}, window._footprint_group = {footprint id: group number}
 # ============================================================
 
@@ -716,10 +1031,12 @@ _SCHEME_FILLS = {                       # state: (fill, outline, text)
 # The muted colours of the groups of apartments (the same colour in the list of types and on the footprints of the group).
 _SCHEME_GROUP_COLORS = [u"#D6DFE9", u"#E8DED2", u"#DFDAE7", u"#E7D9DE", u"#D6E3DE", u"#E4E1CE", u"#E0D9D0", u"#D9DDE4"]
 _SCHEME_DIMMED = (u"#F5F6F7", u"#DDE0E3", u"#C9CDD1")       # a free footprint outside the group of the chosen one
-_SCHEME_SIZE_COLOR = u"#6E757C"                              # the sizes and their dimension lines
-_SCHEME_SIZE_FONT = 12.0
+_SCHEME_SIZE_COLOR = u"#6E757C"                              # the secondary grey of the scheme
+_SCHEME_SIZE_FONT = 13.5          # (the body size of the window)
 _SCHEME_MZK_COLOR = u"#8F949C"                               # the МЗК lines (dashed)
 _SCHEME_CORE_COLOR = u"#171C21"                              # the stair/lift node lines
+_SCHEME_ZONE_COLOR = u"#C8CBCF"                              # the light dashed line round the zone of the choosing rectangle
+_SCHEME_BAND_FILL = u"#2E8F949C"                             # the rectangle being drawn (see-through grey)
 
 
 def _hex_brush(color):
@@ -757,20 +1074,6 @@ def _scheme_text(window, canvas, text, x, y, size, brush, angle=0.0, max_width=N
     return block
 
 
-def _scheme_line(canvas, start, end, brush, thickness=1.0):
-    from System.Windows.Controls import Canvas
-    from System.Windows.Shapes import Line
-
-    line = Line()
-    line.X1, line.Y1, line.X2, line.Y2 = start[0], start[1], end[0], end[1]
-    line.Stroke = brush
-    line.StrokeThickness = thickness
-    line.IsHitTestVisible = False
-    Canvas.SetZIndex(line, 5)
-    canvas.Children.Add(line)
-    return line
-
-
 def _scheme_outline(canvas, points, color, thickness, dashed, tooltip):
     """The line of a МЗК roof (dashed) or of a stair/lift node (solid): an outline with no fill, no click."""
     from System.Windows import Point
@@ -796,6 +1099,48 @@ def _scheme_outline(canvas, points, color, thickness, dashed, tooltip):
     return outline
 
 
+_SCHEME_PRESSED_COLOR = u"#171C21"
+_SCHEME_PRESSED_SECONDS = 0.6
+
+
+def _wire_scheme_button_flash(window):
+    """The buttons beside the scheme turn black with white text when pressed. Wired before their other handlers, so that it
+    is on the screen before anything else happens."""
+    for name in ("AutoPickPlansButton", "AutoPickChosenButton", "SelectTypeButton", "NoLayoutButton", "ClearChoiceButton"):
+        getattr(window, name).Click += _flash_scheme_button
+
+
+def _flash_scheme_button(button, args):
+    """Black with white text, set on the button itself and drawn at once - no animation: the work that follows holds
+    Revit's UI thread, and an animation is left half done on the screen (black, with the text still dark). The usual look
+    comes back a moment later (when the thread is free again)."""
+    try:
+        from System import Action, TimeSpan
+        from System.Windows.Controls import Control, TextBlock
+        from System.Windows.Media import Brushes
+        from System.Windows.Threading import DispatcherPriority, DispatcherTimer
+
+        label = button.Content                       # the TextBlock written inside the button
+        button.Background = _hex_brush(_SCHEME_PRESSED_COLOR)
+        button.Foreground = Brushes.White
+        label.Foreground = Brushes.White             # on the text itself too: nothing it could inherit stays dark
+        # (everything of a higher priority, the drawing too, is done before this returns)
+        button.Dispatcher.Invoke(DispatcherPriority.Loaded, Action(lambda: None))
+        timer = DispatcherTimer()
+        timer.Interval = TimeSpan.FromSeconds(_SCHEME_PRESSED_SECONDS)
+
+        def _back(sender, tick):
+            timer.Stop()
+            button.ClearValue(Control.BackgroundProperty)
+            button.ClearValue(Control.ForegroundProperty)
+            label.ClearValue(TextBlock.ForegroundProperty)
+
+        timer.Tick += _back
+        timer.Start()
+    except Exception:
+        _debug_log(u"DKUI: натиснута кнопка схеми:\n```\n{}\n```".format(traceback.format_exc()))
+
+
 def _show_scheme_columns(window, shown):
     """The buttons and the types (with their headings and dividers) are there while the scheme is."""
     from System.Windows import Visibility
@@ -812,7 +1157,8 @@ def _sync_side_message(window):
     from System.Windows import Visibility
 
     try:
-        buttons = (window.AutoPickPlansButton, window.AutoPickChosenButton, window.SelectTypeButton, window.ClearChoiceButton)
+        buttons = (window.AutoPickPlansButton, window.AutoPickChosenButton, window.SelectTypeButton, window.NoLayoutButton,
+                   window.ClearChoiceButton)
         nothing = all(button.Visibility != Visibility.Visible for button in buttons)
         window.SchemeSideEmpty.Visibility = Visibility.Visible if nothing and getattr(window, "_scheme_shown", False) else Visibility.Collapsed
     except Exception:
@@ -831,7 +1177,7 @@ def _scheme_base_colors(state, group):
     return fill, outline, ink
 
 
-def _draw_scheme(window, items, occupied, assigned, mzk=(), cores=(), groups=()):
+def _draw_scheme(window, items, occupied, assigned, mzk=(), cores=(), groups=(), rotation=0.0):
     """Replace the content of the groups panel by the scheme of `items` (the МЗК and the stair/lift node roofs are lines
     around them); the footprints are coloured by the group of apartments they belong to, and the list of those groups
     (the types) stands beside it."""
@@ -847,7 +1193,8 @@ def _draw_scheme(window, items, occupied, assigned, mzk=(), cores=(), groups=())
     for number, group in enumerate(groups, 1):
         for member in group["members"]:
             group_of[member["id"]] = number
-    layout = floor_scheme.build(items, occupied, set(assigned), mzk_polygons=mzk, core_polygons=cores, group_of=group_of)
+    layout = floor_scheme.build(items, occupied, set(assigned), mzk_polygons=mzk, core_polygons=cores, group_of=group_of,
+                                rotation=rotation)
     if layout is None:
         _set_groups_message(window, u"На цьому виді немає плям квартир.")
         return
@@ -862,7 +1209,7 @@ def _draw_scheme(window, items, occupied, assigned, mzk=(), cores=(), groups=())
         (layout["mzk"], _SCHEME_MZK_COLOR, 1.2, True, u"МЗК"),
         (layout["cores"], _SCHEME_CORE_COLOR, 2.0, False, u"Сходово-ліфтовий вузол"),
     ):
-        for points in regions:                               # (lines only: they carry no sizes)
+        for points in regions:                               # (lines only)
             _scheme_outline(canvas, points, color, thickness, dashed, tooltip)
 
     for shape in layout["shapes"]:
@@ -875,12 +1222,7 @@ def _draw_scheme(window, items, occupied, assigned, mzk=(), cores=(), groups=())
 
         label_x, label_y = shape["label"]
         caption = u"Зайнято" if shape["state"] == "occupied" else u"{}\n{}".format(shape["title"], shape["area"])
-        text = _scheme_text(window, canvas, caption, label_x, label_y, 13.0, size_brush)
-        for size in shape["sizes"]:
-            _scheme_text(window, canvas, size["text"], size["x"], size["y"], _SCHEME_SIZE_FONT, size_brush, size["angle"])
-            _scheme_line(canvas, size["line"][0], size["line"][1], size_brush)
-            for tick in size["ticks"]:
-                _scheme_line(canvas, tick[0], tick[1], size_brush)
+        text = _scheme_text(window, canvas, caption, label_x, label_y, 13.5, size_brush)
         window._schema[shape["id"]] = {"polygon": polygon, "text": text, "state": shape["state"], "extras": [],
                                        "base": _scheme_base_colors(shape["state"], shape.get("group"))}
         if shape["state"] == "assigned" and assigned.get(shape["id"]):
@@ -889,7 +1231,7 @@ def _draw_scheme(window, items, occupied, assigned, mzk=(), cores=(), groups=())
             _add_scheme_name(window, canvas, shape, text, assigned[shape["id"]])
         if shape["state"] in ("free", "assigned"):
             polygon.Cursor = Cursors.Hand
-            polygon.MouseLeftButtonDown += _make_scheme_handler(window, shape["id"])
+    _wire_scheme_stroke(window, canvas, layout["shapes"])
     _paint_schema_choice(window, [])
 
     box = Viewbox()
@@ -897,7 +1239,7 @@ def _draw_scheme(window, items, occupied, assigned, mzk=(), cores=(), groups=())
     box.StretchDirection = StretchDirection.DownOnly
     box.MaxHeight = _SCHEME_MAX_HEIGHT
     box.MaxWidth = _SCHEME_MAX_WIDTH
-    _align_scheme_buttons(window, layout["margin"] * min(1.0, _SCHEME_MAX_HEIGHT / layout["height"], _SCHEME_MAX_WIDTH / layout["width"]))
+    _align_scheme_buttons(window)
     box.HorizontalAlignment = HorizontalAlignment.Left
     box.Child = canvas
     window.AvailableGroupsList.Items.Clear()
@@ -987,16 +1329,19 @@ _SCHEME_MAX_HEIGHT = 520.0       # the scheme is shrunk to this height when it i
 _SCHEME_MAX_WIDTH = 350.0        # ... and to this width (the buttons and the types stand beside it in a window of about 760)
 
 
-def _align_scheme_buttons(window, top):
-    """The buttons beside the scheme start at the top edge of the plan (below the blank margin that holds the size labels),
-    not at the top of the picture."""
+_SCHEME_TEXT_LEAD = 4.0          # the blank above the capitals of a heading (17 px type): taken off so their tops meet the line
+
+
+def _align_scheme_buttons(window):
+    """One top line for everything beside and in the scheme: the dashed zone of the plan, the two dividers and the capitals
+    of the headings beside it."""
     from System.Windows import Thickness
 
     try:
-        window.SchemeSidePanel.Margin = Thickness(12, top, 0, 0)
-        window.SchemeTypesPanel.Margin = Thickness(16, top, 0, 0)           # (the types stand a little farther to the right)
-        window.SchemeDividerLeft.Margin = Thickness(12, top, 0, 0)          # (the dividers start there too)
-        window.SchemeDividerRight.Margin = Thickness(16, top, 0, 0)
+        window.SchemeSidePanel.Margin = Thickness(12, -_SCHEME_TEXT_LEAD, 12, 0)   # (the same on both: the two columns
+        window.SchemeTypesPanel.Margin = Thickness(12, -_SCHEME_TEXT_LEAD, 12, 0)  # are of one width)
+        window.SchemeDividerLeft.Margin = Thickness(12, 0, 0, 0)
+        window.SchemeDividerRight.Margin = Thickness(0)
     except Exception:
         pass
 
@@ -1010,6 +1355,7 @@ def _add_scheme_name(window, canvas, shape, area_text, info):
     from System.Windows.Controls import Canvas
 
     item = info.get("item") or {}
+    no_layout = bool(info.get("none"))              # ("Відсутні підходящі планування": the name opens no tab)
     name = info.get("displayName") or item.get("displayName") or os.path.basename(info.get("rvtPath") or u"") or u"—"
     xs = [x for x, _ in shape["points"]]
     label_x, label_y = shape["label"]
@@ -1031,17 +1377,18 @@ def _add_scheme_name(window, canvas, shape, area_text, info):
     for part in (area_text, block, cross):
         Canvas.SetTop(part, Canvas.GetTop(part) - lift)
 
-    block.IsHitTestVisible = True
-    block.Cursor = _hand_cursor()
-    block.ToolTip = u"Відкрити вкладку цієї квартири"
-    block.MouseEnter += _on_view_label_enter
-    block.MouseLeave += _on_view_label_leave
-    block.MouseLeftButtonDown += _swallow_mouse_event
-    block.MouseLeftButtonUp += _make_open_apartment_handler(window, item or info)
+    if not no_layout:
+        block.IsHitTestVisible = True
+        block.Cursor = _hand_cursor()
+        block.ToolTip = u"Відкрити вкладку цієї квартири"
+        block.MouseEnter += _on_view_label_enter
+        block.MouseLeave += _on_view_label_leave
+        block.MouseLeftButtonDown += _swallow_mouse_event
+        block.MouseLeftButtonUp += _make_open_apartment_handler(window, item or info)
 
     cross.IsHitTestVisible = True
     cross.Cursor = _hand_cursor()
-    cross.ToolTip = u"Очистити вибір цього планування"
+    cross.ToolTip = u"Скасувати: плямі знову можна обрати планування" if no_layout else u"Очистити вибір цього планування"
     cross.MouseLeftButtonDown += _swallow_mouse_event
     cross.MouseLeftButtonUp += _make_clear_layout_handler(window, shape["id"])
     window._schema[shape["id"]]["extras"] = [block, cross]
@@ -1062,6 +1409,17 @@ def _request_clear_layouts(window, footprint_ids):
         window._floor_clear_event.Raise()
 
 
+def _request_no_layout(window):
+    """"Відсутні підходящі планування": the chosen free footprints get no apartment."""
+    schema = getattr(window, "_schema", {})
+    chosen, _group = _scheme_choice_now(window)
+    ids = [roof_id for roof_id in chosen if schema.get(roof_id, {}).get("state") == "free"]
+    if not ids or getattr(window, "_floor_no_layout_event", None) is None:
+        return
+    window._pending_no_layout_ids = ids
+    window._floor_no_layout_event.Raise()
+
+
 def _clear_chosen_layouts(window):
     """"Очистити вибір": the layouts of the chosen footprints (those that have one)."""
     schema = getattr(window, "_schema", {})
@@ -1071,12 +1429,141 @@ def _clear_chosen_layouts(window):
         _request_clear_layouts(window, ids)
 
 
-def _make_scheme_handler(window, footprint_id):
-    def _handler(sender, args):
-        _click_on_scheme(window, footprint_id)
+def _scheme_kinds(window):
+    """{footprint id: what it can be chosen with} for floor_scheme.Stroke: a free footprint - with the free ones of its group;
+    one that has its layout - with any other that has; an occupied one is not chosen."""
+    kinds = {}
+    for footprint_id, shape in getattr(window, "_schema", {}).items():
+        if shape["state"] == "assigned":
+            kinds[footprint_id] = ("assigned", None)
+        elif shape["state"] == "free":
+            number = getattr(window, "_footprint_group", {}).get(footprint_id)
+            if number is not None:
+                kinds[footprint_id] = ("free", number)
+    return kinds
+
+
+def _wire_scheme_stroke(window, canvas, shapes):
+    """The left button over the scheme (the whole canvas: the plan and the blank margin around it, outlined with a light
+    dashed line). A click chooses a footprint, or - on an empty place - takes the whole choice off; held and moved it draws
+    a rectangle that chooses the footprints in it (shown at once, Revit follows on release). The names and crosses of the
+    apartments keep their own clicks."""
+    import floor_scheme
+
+    from System.Windows import Visibility
+    from System.Windows.Controls import Canvas
+    from System.Windows.Media import Brushes, DoubleCollection
+    from System.Windows.Shapes import Rectangle
+
+    canvas.Background = Brushes.Transparent          # (so that the blank margin takes the mouse too)
+    window._stroke = None
+
+    def _rectangle(color, dash, gap, level):
+        shape = Rectangle()
+        shape.Stroke = _hex_brush(color)
+        shape.StrokeThickness = 1.0
+        dashes = DoubleCollection()
+        dashes.Add(dash)
+        dashes.Add(gap)
+        shape.StrokeDashArray = dashes
+        shape.IsHitTestVisible = False
+        Canvas.SetZIndex(shape, level)
+        canvas.Children.Add(shape)
+        return shape
+
+    zone = _rectangle(_SCHEME_ZONE_COLOR, 5.0, 4.0, 1)      # where a rectangle can be started
+    zone.Width, zone.Height = canvas.Width, canvas.Height
+    band = _rectangle(_SCHEME_MZK_COLOR, 4.0, 3.0, 30)      # the rectangle being drawn (grey)
+    band.Fill = _hex_brush(_SCHEME_BAND_FILL)
+    band.Visibility = Visibility.Collapsed
+
+    def _point(args):
+        position = args.GetPosition(canvas)               # (kept inside the zone)
+        return (max(0.0, min(canvas.Width, position.X)), max(0.0, min(canvas.Height, position.Y)))
+
+    def _follow(stroke, point):
+        changed = stroke.move(point)
+        if stroke.dragged:
+            Canvas.SetLeft(band, min(stroke.start[0], point[0]))
+            Canvas.SetTop(band, min(stroke.start[1], point[1]))
+            band.Width, band.Height = abs(point[0] - stroke.start[0]), abs(point[1] - stroke.start[1])
+            band.Visibility = Visibility.Visible
+        if changed:
+            _paint_schema_choice(window, stroke.result())
+
+    def _down(sender, args):
+        window._stroke = floor_scheme.Stroke(shapes, _scheme_kinds(window), _scheme_choice_now(window)[0], _point(args))
+        canvas.CaptureMouse()                         # (the release is seen even outside the scheme)
         args.Handled = True
 
-    return _handler
+    def _move(sender, args):
+        stroke = getattr(window, "_stroke", None)
+        if stroke is not None:
+            _follow(stroke, _point(args))
+
+    def _end():
+        stroke = getattr(window, "_stroke", None)
+        window._stroke = None
+        band.Visibility = Visibility.Collapsed
+        if stroke is not None:
+            _finish_stroke(window, stroke)
+
+    def _up(sender, args):
+        stroke = getattr(window, "_stroke", None)
+        if stroke is None:
+            return
+        _follow(stroke, _point(args))
+        _end()
+        canvas.ReleaseMouseCapture()
+        args.Handled = True
+
+    def _lost(sender, args):                          # (another window took the mouse in the middle of a stroke)
+        _end()
+
+    canvas.MouseLeftButtonDown += _down
+    canvas.MouseMove += _move
+    canvas.MouseLeftButtonUp += _up
+    canvas.LostMouseCapture += _lost
+
+
+def _finish_stroke(window, stroke):
+    """The button was released: a click goes the usual way, the choice of a drawn rectangle is selected in Revit."""
+    if not stroke.dragged:
+        if stroke.start_id is None:
+            _clear_scheme_choice(window)
+        else:
+            _click_on_scheme(window, stroke.start_id)
+        return
+    if not stroke.touched:
+        _paint_schema_choice(window, stroke.chosen)           # (an empty rectangle changes nothing)
+        return
+    remaining = stroke.result()
+    state, number = stroke.kind
+    window._scheme_choice, window._scheme_group = set(remaining), number
+    _paint_schema_choice(window, remaining)                   # at once; Revit follows
+    if state == "assigned":
+        window._pending_floor_pick_ids = remaining
+        window._pending_floor_unpick = False
+        if window._floor_pick_event is not None:
+            window._floor_pick_event.Raise()
+    else:
+        window._pending_group_number = number
+        window._pending_unchoose = False
+        window._pending_member_ids = remaining
+        if window._group_select_event is not None:
+            window._group_select_event.Raise()
+
+
+def _clear_scheme_choice(window):
+    """A click on an empty place of the scheme's zone: no footprint is chosen any more (here and in Revit)."""
+    if not _scheme_choice_now(window)[0]:
+        return
+    window._scheme_choice, window._scheme_group = set(), None
+    _paint_schema_choice(window, [])                          # at once; Revit follows
+    window._pending_floor_pick_ids = []
+    window._pending_floor_unpick = True
+    if window._floor_pick_event is not None:
+        window._floor_pick_event.Raise()
 
 
 def _click_on_scheme(window, footprint_id):
@@ -1188,6 +1675,7 @@ def _paint_schema_choice(window, chosen_ids):
     try:
         window.SelectTypeButton.Visibility = Visibility.Visible if chosen_free and others_left else Visibility.Collapsed
         window.AutoPickChosenButton.Visibility = Visibility.Visible if chosen_free else Visibility.Collapsed
+        window.NoLayoutButton.Visibility = Visibility.Visible if chosen_free and getattr(window, "_floor", None) else Visibility.Collapsed
         window.ClearChoiceButton.Visibility = Visibility.Visible if chosen_assigned else Visibility.Collapsed
     except Exception:
         pass
@@ -1227,6 +1715,26 @@ def _paint_group_choice(window, number, subset):
     _paint_schema_choice(window, chosen)
 
 
+def _selection_ids(uidoc):
+    """The ids (ints) of the elements selected in Revit now."""
+    current = set()
+    for element_id in uidoc.Selection.GetElementIds():
+        try:
+            current.add(int(element_id.Value))
+        except Exception:
+            current.add(int(element_id.IntegerValue))
+    return current
+
+
+def _remember_selection(window, uidoc):
+    """What Revit reports as selected right after Froglet selected the chosen footprints: the later change of the selection
+    is measured against it (`_unchoose_group_if_selection_changed`)."""
+    try:
+        window._selection_baseline = _selection_ids(uidoc)
+    except Exception:
+        window._selection_baseline = None
+
+
 def _unchoose_group_if_selection_changed(window, uiapp):
     """Idling hook: once the Revit selection no longer is exactly what the
     chosen group/line selected (Esc, click on empty space, other pick), the
@@ -1235,20 +1743,39 @@ def _unchoose_group_if_selection_changed(window, uiapp):
     if not chosen:
         return
 
+    # The Revit selection is changed from Revit (Esc, a click on empty space), never while the focus is in this window: a
+    # click on an apartment of the bank must not drop the choice of the footprint.
+    try:
+        if window.IsActive:
+            return
+    except Exception:
+        pass
+
     uidoc = uiapp.ActiveUIDocument
     if uidoc is None:
         return
 
-    current = set()
-    for element_id in uidoc.Selection.GetElementIds():
+    current = _selection_ids(uidoc)
+    if current == chosen or current == getattr(window, "_selection_baseline", None):
+        return                   # (what Revit shows is what was set: Revit may keep fewer of the elements than were asked)
+    if not current:
+        # Revit's selection is empty: Revit itself empties it (a view regenerates, a parameter of the bank is changed, a tab is
+        # opened) as often as the user does with Esc - the choice of the footprints is the user's own and stays (it goes with a click on
+        # the footprint again, "Очистити вибір", the confirmation or another pick). The selection is put back.
         try:
-            current.add(int(element_id.Value))
-        except Exception:
-            current.add(int(element_id.IntegerValue))
+            from System.Collections.Generic import List
+            from Autodesk.Revit.DB import ElementId
 
-    if current == chosen:
+            element_ids = List[ElementId]()
+            for roof_id in sorted(chosen):
+                element_ids.Add(ElementId(int(roof_id)))
+            uidoc.Selection.SetElementIds(element_ids)
+            _remember_selection(window, uidoc)
+        except Exception:
+            pass
         return
 
+    _debug_log(u"DKUI: вибір плями знято: виділення в Revit {} замість {}.".format(sorted(current), sorted(chosen)))
     window._chosen_ids = None
     _selected_group["placements"] = []
     _paint_group_choice(window, None, None)
@@ -1296,6 +1823,11 @@ def _payload_from_members(members, window_code, added_code, placements=None):
             payload["dimLength"] = int(round(depth))
             payload["dimOrdered"] = True
             payload["orderedDims"] = [list(dims) for dims in ordered]
+        elif window_code == "R":
+            # (the sizes are then read either way round: a layout 7 wide and 9 deep also suits a footprint 9 wide and 7 deep)
+            _debug_log(u"DKUI: Рядове: напрямок фасаду плями невідомий або плями різної орієнтації - "
+                       u"ширина й глибина шукаються в обидва боки (ordered={}).".format(
+                           u"немає" if not ordered else u"різна"))
     return payload
 
 
@@ -1367,11 +1899,13 @@ def _select_group(window, uiapp):
     for member_id in member_ids:
         ids.Add(ElementId(member_id))
     uidoc.Selection.SetElementIds(ids)
+    _remember_selection(window, uidoc)
 
     _selected_group["placements"] = _placements_cached(window, uiapp, view, member_ids)
 
     window._chosen_ids = set(member_ids)
     window._chosen_group_number = number
+    _open_bank_tab(window, select=False)                  # (closed by the user: a choice of footprints brings it back)
     if getattr(window, "_scheme_choice", None) == set(member_ids):          # (no newer click: Revit has caught up)
         window._scheme_choice = None
     # (the whole group chosen is not a "subset" for the painting of the lines)
@@ -1407,6 +1941,65 @@ def _floor_all_assigned(window):
 _PICK_FLOOR = "floor"        # "Розпланування поверху" (chosen at first)
 
 
+# "Відсутні підходящі планування": a footprint the user marked as one no layout suits. It has an entry in floor["assigned"]
+# like a confirmed one (green, "Без планування", counted as done) - but with "none": True: nothing is placed on it. The mark
+# is kept per plan in window._no_layout {view id: {roof ids}}, so that it outlives "Запустити" (which ends the floor-layout
+# mode) and counts - with the footprints that have an apartment - when the floor is complete for "Створення групи поверху".
+_NO_LAYOUT_NAME = u"Без планування"
+
+
+def _no_layout_entry():
+    return {"none": True, "rvtPath": None, "displayName": _NO_LAYOUT_NAME, "item": None, "placement": None, "source": "user"}
+
+
+def _skipped_ids(window, view_id):
+    store = getattr(window, "_no_layout", None)
+    if store is None:
+        store = window._no_layout = {}
+    return store.setdefault(view_id, set())
+
+
+def _real_assigned(floor):
+    """The apartments really chosen (not the footprints marked as having no suitable layout)."""
+    return dict((roof_id, entry) for roof_id, entry in floor["assigned"].items() if not entry.get("none"))
+
+
+def _mark_no_layout(window, uiapp):
+    """"Відсутні підходящі планування": the free footprints chosen on the scheme get no apartment. Runs in an API context."""
+    floor = getattr(window, "_floor", None)
+    ids = [roof_id for roof_id in (getattr(window, "_pending_no_layout_ids", None) or [])]
+    window._pending_no_layout_ids = []
+    if not floor:
+        return
+    ids = [roof_id for roof_id in ids if roof_id in floor["footprints"] and roof_id not in floor["assigned"]]
+    if not ids:
+        return
+
+    skipped = _skipped_ids(window, floor["viewId"])
+    for roof_id in ids:
+        floor["assigned"][roof_id] = _no_layout_entry()
+        skipped.add(roof_id)
+
+    _selected_group["placements"] = []
+    if dkui_bridge is not None:
+        try:
+            dkui_bridge.set_last_apartment_placement(None)
+        except Exception:
+            pass
+    window._chosen_ids = None
+    window._scheme_choice = None
+    try:
+        _paint_group_choice(window, None, None)
+    except Exception:
+        pass
+    window._pending_green_ids = list(ids)
+    _mark_floor_confirmed(window, uiapp)        # (green in the plan, the scheme and the list are redrawn, the stage is followed)
+    _refresh_floor_buttons(window)
+    window.StatusText.Text = u"Для плям без підходящих планувань: {}. Підтверджено плям: {} з {}.".format(
+        len(ids), len(floor["assigned"]), len(floor["footprints"])
+    )
+
+
 def _auto_start_floor_layout(window, view, items, occupied):
     """"Розпланування поверху" is chosen by default: on a plan Froglet made that still has free footprints the
     floor-layout mode starts by itself (as if its button was pressed) - unless the user chose the single pick.
@@ -1433,9 +2026,12 @@ def _sync_run_buttons(window):
     try:
         floor = getattr(window, "_floor", None)
         window.FloorRunButton.Visibility = (
-            Visibility.Visible if floor and floor["assigned"] and window.FootprintExpander.IsExpanded else Visibility.Collapsed
+            Visibility.Visible if floor and _real_assigned(floor) and window.FootprintExpander.IsExpanded else Visibility.Collapsed
         )
+        if floor and _choice_pending(window):           # (a footprint is chosen: "Підтвердити вибір" is the button then, not this one)
+            window.FloorRunButton.Visibility = Visibility.Collapsed
         window.PlacedRunButton.Visibility = Visibility.Visible if window.GeometryExpander.IsExpanded else Visibility.Collapsed
+        _sync_bank_run_buttons(window)
         # "Автоматичний вибір планувань для решти плям" is there only while some footprint still has no layout chosen.
         if floor:
             pending = any(roof_id not in floor["assigned"] for roof_id in floor["footprints"])
@@ -1443,6 +2039,8 @@ def _sync_run_buttons(window):
             view_items = getattr(window, "_view_items", None)
             occupied_pair = getattr(window, "_occupied", None)
             taken = occupied_pair[1] if occupied_pair and view_items and occupied_pair[0] == view_items[0] else set()
+            if view_items:
+                taken = set(taken) | _skipped_ids(window, view_items[0])
             pending = bool(view_items) and any(item["id"] not in taken for item in view_items[1])
         # (and not while a footprint is chosen: then the buttons for the chosen ones stand there; nor while "Запустити" is placing
         # the floor: the mode is already off, "occupied" is not read again yet, so the footprints being placed would look free)
@@ -1461,23 +2059,45 @@ def _refresh_floor_buttons(window):
     # (the "Автоматичний вибір" button is always there: it works for the floor layout and for one picked footprint)
     # Same "Запустити" on the "Вибір квартири" tab once every footprint has
     # its apartment; gone again after placing / cancelling.
+    # (the bank tab's button and the "Запустити" of every open apartment tab are set there, too)
     _sync_run_buttons(window)
+    _sync_bank_run_buttons(window)
 
-    # The bank tab's button and the "Запустити" of every open apartment tab.
-    window.RunButton.Content = _run_button_text(window)
-    for detail_button in getattr(window, "_detail_run_buttons", []):
-        try:
-            detail_button.Content = _run_button_text(window)
-        except Exception:
-            pass
+
+def _choice_pending(window):
+    """In the floor layout a footprint (or more) is chosen on the scheme: what the bank's apartment is for is confirming it."""
+    return bool(getattr(window, "_floor", None)) and bool(getattr(window, "_chosen_ids", None))
 
 
 def _run_button_text(window):
-    """"Підтвердити вибір" while floor-layout mode still needs apartments
-    confirmed, "Запустити" otherwise."""
-    if getattr(window, "_floor", None) and not _floor_all_assigned(window):
+    """"Підтвердити вибір" while floor-layout mode still needs apartments confirmed - or a footprint is chosen (to give it
+    another apartment, even when every footprint has one) - "Запустити" otherwise."""
+    if getattr(window, "_floor", None) and (not _floor_all_assigned(window) or _choice_pending(window)):
         return u"Підтвердити вибір"
     return u"Запустити"
+
+
+def _sync_bank_run_buttons(window):
+    """The button at the bottom right of the bank tab and of every apartment tab: while a footprint is chosen it is NOT there
+    until an apartment was clicked in the bank for it (then it is "Підтвердити вибір"); with nothing chosen it is "Запустити" /
+    "Підтвердити вибір" as the layout needs."""
+    from System.Windows import Visibility
+
+    try:
+        if _choice_pending(window):
+            visible = getattr(window, "_card_clicked_for", None) == frozenset(window._chosen_ids)
+        else:
+            window._card_clicked_for = None
+            visible = True
+        text = _run_button_text(window)
+        for button in [window.RunButton] + list(getattr(window, "_detail_run_buttons", [])):
+            try:
+                button.Content = text
+                button.Visibility = Visibility.Visible if visible else Visibility.Collapsed
+            except Exception:
+                pass
+    except Exception:
+        pass
 
 
 def _rank_apartments(apartments, type_code, window_code, added_code, area, dims, footprints=None, ordered_dims=None):
@@ -1521,6 +2141,29 @@ def _closest_type_groups(apartments, type_code):
 
 
 def _auto_pick_floor_plans(window, uiapp):
+    """The plans are picked for the footprints under the "Work in Frogress" card (the one a placement shows too); the share
+    done grows with every group of footprints ranked. It goes down whatever happens."""
+    card = _card()
+    shown = _card_start(card)
+    state = {"cancelled": False}
+
+    def _progress(fraction):
+        if not shown:
+            return True
+        if card.cancel_requested:
+            state["cancelled"] = True
+            return False                   # (the x on the card: stop picking; what is picked stays)
+        card.blink(fraction)
+        return True
+
+    try:
+        _auto_pick_floor_plans_now(window, uiapp, _progress)
+    finally:
+        if shown:
+            card.stop()
+
+
+def _auto_pick_floor_plans_now(window, uiapp, progress=None):
     """"Автоматичний вибір": for each group of footprints that has
     no apartment yet - or only for the footprints chosen on the scheme, when any are - pick the most suitable plan
     (area + size) and confirm it for all of them - nothing is placed until "Запустити". Outside the
@@ -1567,31 +2210,35 @@ def _auto_pick_floor_plans(window, uiapp):
     placements = _placements_cached(window, uiapp, uidoc.ActiveView, [item["id"] for item in pending])
 
     choices = {}
+    work = []                                  # (the groups to rank: the card's share grows with each)
     for group in apartment_groups.group_footprints(pending):
         ordered = facade_fit.ordered_dims(group["members"], placements) if group["window"] == "R" else None
         for members, ordered_dims in facade_fit.split_by_orientation(group["members"], ordered):
-            type_codes = [str(m["type"]).strip()[:1] for m in members]
-            type_code = max(set(type_codes), key=type_codes.count)
-            areas = [m["area"] for m in members if m["area"] is not None]
-            dims = (
-                sum(m["dims"][0] for m in members) / len(members),
-                sum(m["dims"][1] for m in members) / len(members),
-            )
-            if ordered_dims:
-                dims = facade_fit.average(ordered_dims)
+            work.append((group, members, ordered_dims))
+    if progress is not None:
+        progress(0.05)
+    for done, (group, members, ordered_dims) in enumerate(work):
+        if progress is not None and progress(0.05 + 0.9 * done / float(max(1, len(work)))) is False:
+            break
+        type_codes = [str(m["type"]).strip()[:1] for m in members]
+        type_code = max(set(type_codes), key=type_codes.count)
+        areas = [m["area"] for m in members if m["area"] is not None]
+        dims = (
+            sum(m["dims"][0] for m in members) / len(members),
+            sum(m["dims"][1] for m in members) / len(members),
+        )
+        if ordered_dims:
+            dims = facade_fit.average(ordered_dims)
 
-            def _rank():
-                return _rank_apartments(
-                    apartments, type_code, group["window"], group["added"],
-                    sum(areas) / len(areas) if areas else None, dims,
-                    footprints=[m["footprint"] for m in members if m.get("footprint")],
-                    ordered_dims=ordered_dims,
-                )
-
-            ranked = _rank()
-            if ranked:
-                for member in members:
-                    choices[member["id"]] = ranked   # best first; the rest are the alternatives
+        ranked = _rank_apartments(
+            apartments, type_code, group["window"], group["added"],
+            sum(areas) / len(areas) if areas else None, dims,
+            footprints=[m["footprint"] for m in members if m.get("footprint")],
+            ordered_dims=ordered_dims,
+        )
+        if ranked:
+            for member in members:
+                choices[member["id"]] = ranked   # best first; the rest are the alternatives
 
     placement_by_roof = dict(
         (placement["roofId"], placement) for placement in placements
@@ -1629,6 +2276,169 @@ def _auto_pick_floor_plans(window, uiapp):
         + (u" Без підходящої квартири: {} - оберіть їх вручну." .format(left) if left else
            u" Перевірте вибір і натисніть «Запустити».")
     )
+
+
+def _rotate_active_view(window, uiapp):
+    """On entering a plan Froglet made (it becomes the active view, or the floor layout starts on it) the plan gets ITS
+    remembered turn back (created_views.get_rotation: the direction of the roofs picked for it). A plan made before the turn
+    was remembered takes it from the roofs it shows, once, and keeps it. Runs in an API context. Never raises."""
+    try:
+        from Autodesk.Revit.DB import BuiltInCategory, FilteredElementCollector, ViewPlan
+
+        import created_views
+        import floor_plan_creation
+        import view_rotation
+
+        uidoc = uiapp.ActiveUIDocument
+        view = uidoc.ActiveView if uidoc is not None else None
+        if view is None or not isinstance(view, ViewPlan) or not created_views.is_created(uidoc.Document, view):
+            return
+        document = uidoc.Document
+        direction, roofs = created_views.get_rotation(document, view)
+        if direction is None:
+            roofs = list(FilteredElementCollector(document, view.Id)
+                         .OfCategory(BuiltInCategory.OST_Roofs).WhereElementIsNotElementType())
+            direction = floor_plan_creation._footprints_direction(document, roofs) if roofs else None
+            if direction is None:
+                return
+            created_views.set_rotation(document, view, direction, roofs)
+        state = view_rotation.rotate_on_entry(document, view, direction, roofs)
+        if state == "rotated":
+            floor_plan_creation._zoom_to_fit(uidoc, view)
+            window.StatusText.Text = u"Вид повернуто за напрямком плям."
+            if getattr(window, "_groups_event", None) is not None:
+                window._groups_event.Raise()          # (the scheme turns like the view)
+    except Exception:
+        _debug_log(u"DKUI: вид не повернуто:\n```\n{}\n```".format(traceback.format_exc()))
+
+
+def _create_floor_group(window, uiapp):
+    """"Створення групи поверху" (the third row): the apartments and the stair/lift cores of the active floor are ungrouped
+    and grouped again as one group (floor_group.py), under the "Work in Frogress" card. Runs in an API context."""
+    import floor_group
+
+    uidoc = uiapp.ActiveUIDocument
+    if uidoc is None:
+        return
+    card = _card()
+    shown = _card_start(card)
+
+    def _progress(fraction):
+        if shown:
+            card.blink(fraction)
+
+    try:
+        result = floor_group.run(uiapp, uidoc.Document, uidoc.ActiveView, _progress)
+    except Exception:
+        _debug_log(u"DKUI: групу поверху не створено:\n```\n{}\n```".format(traceback.format_exc()))
+        result = {"done": False, "message": u"Групу поверху не створено (докладніше в журналі)."}
+    finally:
+        if shown:
+            card.stop()
+    if result["done"]:
+        # The whole report goes to the log (the "log" in the left corner).
+        window.StatusText.Text = result["message"]
+    else:
+        window.StatusText.Text = result["message"]
+        forms.alert(result["message"], title="Froglet")
+    if result["done"]:
+        try:
+            # The floor's group was made out of ungrouped elements: what the plan showed of the footprints (the 90 % transparency of
+            # the occupied ones) is put on again, whatever the cache remembers of it.
+            try:
+                view_key = int(uidoc.ActiveView.Id.Value) if hasattr(uidoc.ActiveView.Id, "Value") else int(uidoc.ActiveView.Id.IntegerValue)
+                getattr(window, "_roof_shown", {}).pop(view_key, None)
+            except Exception:
+                pass
+            _refresh_available_groups(window, uiapp)
+            if getattr(window, "_placed_event", None) is not None:
+                window._placed_event.Raise()
+        except Exception:
+            _debug_log(u"DKUI: вікно після групи поверху не оновлено:\n```\n{}\n```".format(traceback.format_exc()))
+
+
+_LOG_KEEP = 300             # the log keeps this many of the last messages
+
+
+def _install_status_log(window):
+    """Every message the code puts in `window.StatusText` (it is not shown any more) goes to the log instead: the "log" in the
+    left corner opens it. A change of the text is what counts, so it works for every place that writes the status."""
+    from System import EventHandler
+    from System.ComponentModel import DependencyPropertyDescriptor
+    from System.Windows.Controls import TextBlock
+
+    window._log_entries = []
+    window._log_box = None
+
+    def _changed(sender, args):
+        try:
+            _append_log(window, window.StatusText.Text)
+        except Exception:
+            pass
+
+    DependencyPropertyDescriptor.FromProperty(TextBlock.TextProperty, TextBlock).AddValueChanged(
+        window.StatusText, EventHandler(_changed))
+
+
+def _log_text(window):
+    entries = getattr(window, "_log_entries", None) or []
+    return u"\n\n".join(entries) if entries else u"Повідомлень поки немає."
+
+
+def _append_log(window, text):
+    import time
+
+    text = (text or u"").strip()
+    if not text:
+        return
+    entries = window._log_entries
+    entries.append(u"{}  {}".format(time.strftime("%H:%M:%S"), text))
+    del entries[:-_LOG_KEEP]
+    box = getattr(window, "_log_box", None)
+    if box is not None:                          # (the log is open: it grows with the messages)
+        try:
+            box.Text = _log_text(window)
+            box.ScrollToEnd()
+        except Exception:
+            window._log_box = None
+
+
+def _show_floor_group_log(window):
+    """The "log" in the left corner: a small window with the messages of Froglet (the text can be selected and copied), the
+    last at the bottom. One window; pressed again, it comes to the front."""
+    text = _log_text(window)
+    try:
+        from System.Windows import Window, Thickness, TextWrapping, WindowStartupLocation
+        from System.Windows.Controls import TextBox, ScrollBarVisibility
+
+        shown = getattr(window, "_floor_log_window", None)
+        try:
+            if shown is not None and shown.IsLoaded:
+                shown.Activate()
+                return
+        except Exception:
+            pass
+        log_window = Window()
+        log_window.Title = u"Froglet - повідомлення"
+        log_window.Width, log_window.Height = 560.0, 300.0
+        log_window.Owner = window
+        log_window.WindowStartupLocation = WindowStartupLocation.CenterOwner
+        box = TextBox()
+        window._log_box = box
+        box.Text = text
+        box.IsReadOnly = True
+        box.TextWrapping = TextWrapping.Wrap
+        box.VerticalScrollBarVisibility = ScrollBarVisibility.Auto
+        box.Padding = Thickness(16)
+        box.BorderThickness = Thickness(0)
+        box.FontFamily = window.FontFamily
+        box.FontSize = 13.5
+        log_window.Content = box
+        window._floor_log_window = log_window
+        log_window.Show()
+        box.ScrollToEnd()
+    except Exception:
+        _debug_log(u"DKUI: підсумок групи поверху не показано:\n```\n{}\n```".format(traceback.format_exc()))
 
 
 def _auto_pick_picked_footprints(window):
@@ -1680,13 +2490,21 @@ def _clear_floor_assignments(window, uiapp):
 
     floor = getattr(window, "_floor", None)
     uidoc = uiapp.ActiveUIDocument
-    ids = [roof_id for roof_id in (window._pending_clear_ids or []) if floor and roof_id in floor["assigned"]]
+    view_items = getattr(window, "_view_items", None)
+    skipped = _skipped_ids(window, view_items[0]) if view_items else set()
+    # (a footprint marked "Відсутні підходящі планування" can be cleared when the floor-layout mode is off, too)
+    ids = [roof_id for roof_id in (window._pending_clear_ids or [])
+           if (floor and roof_id in floor["assigned"]) or roof_id in skipped]
     window._pending_clear_ids = []
     if not ids or uidoc is None:
         return
 
     for roof_id in ids:
-        del floor["assigned"][roof_id]
+        skipped.discard(roof_id)
+        if floor and roof_id in floor["assigned"]:
+            del floor["assigned"][roof_id]
+    if not floor:
+        floor = {"assigned": {}, "footprints": set()}
 
     # Anything chosen/selected a moment ago may include these footprints.
     window._chosen_ids = None
@@ -1723,9 +2541,11 @@ def _pick_floor_footprints(window, uiapp):
     if uidoc is None:
         return
     if not ids and unpick:
-        # The last chosen footprint was clicked again: nothing is chosen any more.
+        # The last chosen footprint was clicked again, or an empty place of the scheme: nothing is chosen any more.
         window._chosen_ids = None
         window._chosen_group_number = None
+        if getattr(window, "_scheme_choice", None) == set():
+            window._scheme_choice = None
         _selected_group["placements"] = []
         try:
             uidoc.Selection.SetElementIds(List[ElementId]())
@@ -1742,11 +2562,13 @@ def _pick_floor_footprints(window, uiapp):
     for roof_id in ids:
         element_ids.Add(ElementId(roof_id))
     uidoc.Selection.SetElementIds(element_ids)
+    _remember_selection(window, uidoc)
 
     _selected_group["placements"] = _placements_cached(window, uiapp, uidoc.ActiveView, ids)
 
     window._chosen_ids = set(ids)
     window._chosen_group_number = None
+    _open_bank_tab(window, select=False)
     try:
         _paint_group_choice(window, None, None)
     except Exception:
@@ -1801,13 +2623,15 @@ def _start_floor_layout(window, uiapp):
         )
         return
 
-    items = apartment_groups.collect_footprints(uiapp, view)
+    items = _read_footprints(
+        window, uiapp, view, int(view.Id.Value) if hasattr(view.Id, "Value") else int(view.Id.IntegerValue))
     if not items:
         forms.alert(u"На цьому виді немає плям квартир.", title="Froglet")
         return
 
-    # (The view is turned earlier - when the plan is created and the roofs to
-    # show are picked: floor_plan_creation. Not here.)
+    # The plan is turned for its footprints on entering the layout, too (the angle is the project's: another plan may have
+    # changed it since this one was made).
+    _rotate_active_view(window, uiapp)
 
     # Forget any earlier single pick / group choice - only picks made from
     # now on may be confirmed.
@@ -1827,8 +2651,11 @@ def _start_floor_layout(window, uiapp):
     window._occupied = (view_id, occupied)
 
     open_ids = set(item["id"] for item in items if item["id"] not in occupied)
-    if not open_ids:
-        forms.alert(u"На всіх плямах цього виду вже є квартири.", title="Froglet")
+    skipped = _skipped_ids(window, view_id)
+    skipped &= open_ids
+    if not (open_ids - skipped):
+        forms.alert(u"На всіх плямах цього виду вже є квартири або вони позначені як такі, що не мають підходящих планувань.",
+                    title="Froglet")
         return
 
     window._floor = {
@@ -1838,44 +2665,37 @@ def _start_floor_layout(window, uiapp):
         # (kept empty): footprints are shown by overriding the roof itself.
         "footprints": open_ids,
         "regions": {},
-        "assigned": {},
+        "assigned": dict((roof_id, _no_layout_entry()) for roof_id in skipped),     # (marked "Відсутні підходящі планування")
         "items": items,
-        "info": dict(
-            (item["id"], {
-                "type": item["type"], "area": item["area"], "dims": item["dims"],
-                "window": item["window"], "added": item["added"],
-                "id": item["id"], "footprint": item.get("footprint"),
-            })
-            for item in items
-        ),
+        "info": _floor_info(items),
     }
-    # Placement order: the footprints next to a сходово-ліфтовий вузол first,
-    # then outwards through their neighbours.
-    try:
-        import placement_order
-        window._floor["order"] = placement_order.order_footprints(
-            items, open_ids, placement_order.stair_core_polygons(uidoc.Document, view)
-        )
-    except Exception:
-        logger.warning("DKUI: порядок розміщення не визначено: %s", traceback.format_exc())
-        window._floor["order"] = []
+    window._floor["order"] = _floor_order(uidoc.Document, view, items, open_ids)
     window._floor_expanded = set()
 
     # (a footprint of the single pick that was blue is not chosen any more: that pick was forgotten above)
     window._chosen_ids = None
+    # The footprints were read again just now: the groups and the scheme are rebuilt from them. Left as they were, a click on
+    # the scheme took the old window placement / added part (a roof added meanwhile changes them) into the bank's filters.
+    # (the rebuild puts the footprints' colours on, too)
     try:
-        _sync_floor_colors(window, uiapp, [])
+        _refresh_available_groups(window, uiapp, items=items)
     except Exception:
-        _debug_log(u"DKUI: підсвітку плям не скинуто:\n```\n{}\n```".format(traceback.format_exc()))
+        _debug_log(u"DKUI: список груп не оновлено:\n```\n{}\n```".format(traceback.format_exc()))
 
     _refresh_floor_buttons(window)
     window.StatusText.Text = (
         u"Розпланування поверху: оберіть плями ({}), потім квартиру і натисніть «Підтвердити вибір»."
-        .format(len(open_ids))
+        .format(len(open_ids - skipped))
     )
-    # By default the open plan is filled by the script at once; what the user does not like he changes (the cross, "Очистити",
-    # the bank tab). It starts by itself, so no dialog when the bank is empty.
-    if getattr(window, "_floor_auto_event", None) is not None:
+    # By default the open plan is filled by the script at once - ONCE for a plan, when it was just created; what the user does
+    # not like he changes (the cross, "Очистити", the bank tab). When the layout starts again later (a placed apartment was
+    # deleted, its footprint is free) nothing is picked by itself: the button "Автоматичний вибір" is there for that. It starts
+    # by itself, so no dialog when the bank is empty.
+    auto_done = getattr(window, "_auto_picked_views", None)
+    if auto_done is None:
+        auto_done = window._auto_picked_views = set()
+    if getattr(window, "_floor_auto_event", None) is not None and view_id not in auto_done:
+        auto_done.add(view_id)
         window._auto_scope = "all"
         window._auto_silent = True
         window._floor_auto_event.Raise()
@@ -1891,6 +2711,8 @@ def _cancel_floor_layout(window, uiapp):
     window._floor_cleanup = None
     window._floor = None
     window._display_chosen = set()
+    window._chosen_ids = None                 # (leaving the mode: nothing stays chosen - the rebuild below would put it back)
+    _selected_group["placements"] = []
 
     if floor:
         window._last_floor_items = (floor["viewId"], floor["items"])
@@ -1905,6 +2727,15 @@ def _cancel_floor_layout(window, uiapp):
             pass
 
     uidoc = uiapp.ActiveUIDocument
+    if floor:
+        # After "Запустити" (or leaving the mode) every footprint of the floor gets its look again, whatever the cache of
+        # what is shown says: the green of the confirmed footprints must go, the occupied ones become transparent.
+        try:
+            shown = window._roof_shown.setdefault(floor["viewId"], {})
+            for item in floor["items"]:
+                shown[item["id"]] = None
+        except Exception:
+            pass
     _sync_floor_colors(window, uiapp, [])
 
     _refresh_floor_buttons(window)
@@ -1945,6 +2776,9 @@ def _sync_floor_colors(window, uiapp, chosen):
         window._display_chosen = set(chosen)
     chosen_ids = getattr(window, "_display_chosen", set())
     assigned = floor["assigned"] if floor_here else {}
+    marked = _skipped_ids(window, view_id)                         # ("Відсутні підходящі планування": green with the floor layout off, too)
+    if marked and not marked <= set(assigned):
+        assigned = set(assigned) | marked
     footprints = floor["footprints"] if floor_here else None      # (outside the floor layout any chosen footprint is blue)
 
     occupied_pair = getattr(window, "_occupied", None)
@@ -1969,9 +2803,18 @@ def _sync_floor_colors(window, uiapp, chosen):
     if not changes:
         return
 
+    _debug_log(u"DKUI: вигляд плям: змінюється {} (обрані {}, з квартирою {}, зайняті {}).".format(
+        len(changes), sum(1 for s in changes.values() if s[0]), sum(1 for s in changes.values() if s[1]),
+        sum(1 for s in changes.values() if s[2])))
     view = uidoc.Document.GetElement(ElementId(view_id))
     if view is not None:
-        floor_layout.apply_states(uidoc.Document, view, {}, {}, changes)
+        failed = floor_layout.apply_states(uidoc.Document, view, {}, {}, changes)
+        if failed:
+            # What did not take its look is not remembered as shown (the next sync tries it again) - a roof that was left
+            # green or opaque once stayed so for good, because the cache said it was done.
+            for roof_id in failed:
+                shown[roof_id] = None
+            _debug_log(u"DKUI: вигляд {} з {} дахів плям не змінено (буде ще одна спроба)".format(len(failed), len(changes)))
 
 
 def _mark_floor_confirmed(window, uiapp):
@@ -2007,6 +2850,9 @@ def _confirm_floor_choice(window, item, quiet=False):
     floor = window._floor
 
     placements = list(_selected_group["placements"])
+    from_group = len(placements)
+    chosen_now = sorted(getattr(window, "_chosen_ids", None) or [])
+    last = None
     if not placements and dkui_bridge is not None:
         try:
             last = dkui_bridge.get_last_apartment_placement()
@@ -2014,11 +2860,21 @@ def _confirm_floor_choice(window, item, quiet=False):
             last = None
         if last:
             placements = [last]
+    if not placements and chosen_now:
+        # The footprints are still chosen (blue) but their placements were lost: they are taken from the cache of the ones read
+        # for the choice.
+        cache = getattr(window, "_placement_cache", None) or {}
+        import copy
+        placements = [copy.deepcopy(cache[roof_id]) for roof_id in chosen_now if cache.get(roof_id)]
 
+    before = len(placements)
     placements = [
         placement for placement in placements
         if placement.get("roofId") in floor["footprints"]
     ]
+    _debug_log(u"DKUI: підтвердження вибору: розрахунків з вибору {}, обрані плями {}, останній одиночний розрахунок {}, "
+               u"після відбору за планом поверху {} з {} (плям у плані: {}).".format(
+                   from_group, chosen_now, bool(last), len(placements), before, len(floor["footprints"])))
     if not placements and quiet:
         window.StatusText.Text = u"Усі плями вже мають планування. Натисніть «Запустити»."
         return
@@ -2030,7 +2886,9 @@ def _confirm_floor_choice(window, item, quiet=False):
         )
         return
 
+    skipped = _skipped_ids(window, floor["viewId"])
     for placement in placements:
+        skipped.discard(placement["roofId"])         # (a layout was chosen after all for a footprint marked as having none)
         floor["assigned"][placement["roofId"]] = {
             "rvtPath": item.get("rvtPath"),
             "displayName": item.get("displayName"),
@@ -2083,7 +2941,7 @@ def _run_floor_layout(window):
     position = dict((roof_id, index) for index, roof_id in enumerate(floor.get("order") or []))
     requests = []
     for _roof_id, entry in sorted(
-        floor["assigned"].items(), key=lambda pair: (position.get(pair[0], len(position)), pair[0])
+        _real_assigned(floor).items(), key=lambda pair: (position.get(pair[0], len(position)), pair[0])
     ):
         single = _build_placement_request(entry["rvtPath"], entry["displayName"], entry["placement"])
         # Who chose it: only the script's choices may be swapped (see
@@ -2095,6 +2953,13 @@ def _run_floor_layout(window):
             if alt.get("rvtPath") != entry["rvtPath"]
         ]
         requests.append(single)
+    if not requests:
+        # Only footprints marked "Відсутні підходящі планування": nothing to place; the floor is as laid out as it will be
+        # (the stage is followed from the footprints that have an apartment and the marked ones).
+        window.StatusText.Text = u"Плям без підходящих планувань: {}. Квартири розміщувати нема що.".format(len(floor["assigned"]))
+        if window._groups_event is not None:
+            window._groups_event.Raise()
+        return
     dkui_bridge.set_pending_run_request({"batch": requests})
 
     window._floor_cleanup = floor  # the cancel handler below clears the view
@@ -2126,6 +2991,16 @@ def _subscribe_created_views_live_update(window):
                     window._placed_event.Raise()
                 if getattr(window, "_floor_copy", None) and getattr(window, "_floors_event", None) is not None:
                     window._floors_event.Raise()       # section mode: the laid-out floors may have changed
+        except Exception:
+            pass
+
+        # A roof was added, edited or deleted: the footprints the window keeps are old.
+        try:
+            known = getattr(window, "_known_roof_ids", None)
+            if known is not None and _document_change_touches_roofs(args, known):
+                window._roof_revision = getattr(window, "_roof_revision", 0) + 1
+                if getattr(window, "_view_items", None) and window._roofs_event is not None:
+                    window._roofs_event.Raise()
         except Exception:
             pass
 
@@ -2164,6 +3039,8 @@ def _subscribe_created_views_live_update(window):
             created = created_views.is_created(args.Document, args.CurrentActiveView)
 
             if created:
+                if getattr(window, "_view_rotate_event", None) is not None:
+                    window._view_rotate_event.Raise()          # (the plan is turned for its footprints each time it is entered)
                 _set_groups_message(window, u"Обчислення…")
                 if window._groups_event is not None:
                     window._groups_event.Raise()
@@ -2685,9 +3562,12 @@ def _refresh_footprint_pick_event(window):
                     uiapp.ActiveUIDocument.Selection.SetElementIds(selection)
                     window._chosen_ids = set([roof_id])
                     window._chosen_group_number = None
+                    _open_bank_tab(window, select=False)
+                    _remember_selection(window, uiapp.ActiveUIDocument)
                     _sync_floor_colors(window, uiapp, [roof_id])
                 else:
                     _sync_floor_colors(window, uiapp, [])
+                _sync_bank_run_buttons(window)
         finally:
             pass
 
@@ -2697,12 +3577,16 @@ def _refresh_footprint_pick_event(window):
     window._footprint_pick_event = ExternalEvent.Create(handler)
 
     def _create_floor_plan(uiapp):
+        plan_card = _PlanCard()
         try:
-            _run_floor_plan_creation(uiapp)
+            _run_floor_plan_creation(uiapp, plan_card.step,
+                                     lambda view: _prepare_floor_plan(window, uiapp, view, plan_card),
+                                     lambda shown: _show_confirm_roofs(window, uiapp, shown))
             _refresh_created_views(window, uiapp)
             if window._groups_event is not None:
                 window._groups_event.Raise()
         finally:
+            plan_card.down()            # (whatever happened)
             # (black while the choice in Revit is going on)
             window.SelectLevelSectionButton.Style = window.FindResource("FlashActionButtonStyle")
 
@@ -2774,6 +3658,10 @@ def _refresh_footprint_pick_event(window):
     window._group_select_event = ExternalEvent.Create(select_handler)
     window.SelectTypeButton.Click += lambda sender, args: _choose_whole_type(window)
     window.ClearChoiceButton.Click += lambda sender, args: _clear_chosen_layouts(window)
+    window._floor_no_layout_event = ExternalEvent.Create(_CallbackExternalEventHandler(
+        lambda uiapp: _mark_no_layout(window, uiapp), "Froglet No Suitable Layout"
+    ))
+    window.NoLayoutButton.Click += lambda sender, args: _request_no_layout(window)
 
     open_view_handler = _CallbackExternalEventHandler(
         lambda uiapp: _open_created_view(window, uiapp), "Froglet Open Created View"
@@ -2782,6 +3670,9 @@ def _refresh_footprint_pick_event(window):
 
     window._floor_start_event = ExternalEvent.Create(_CallbackExternalEventHandler(
         lambda uiapp: _start_floor_layout(window, uiapp), "Froglet Start Floor Layout"
+    ))
+    window._view_rotate_event = ExternalEvent.Create(_CallbackExternalEventHandler(
+        lambda uiapp: _rotate_active_view(window, uiapp), "Froglet Rotate Active View"
     ))
     window._floor_cancel_event = ExternalEvent.Create(_CallbackExternalEventHandler(
         lambda uiapp: _cancel_floor_layout(window, uiapp), "Froglet Cancel Floor Layout"
@@ -2794,6 +3685,9 @@ def _refresh_footprint_pick_event(window):
     ))
     window._occupancy_event = ExternalEvent.Create(_CallbackExternalEventHandler(
         lambda uiapp: _occupancy_changed(window, uiapp), "Froglet Apartments Changed"
+    ))
+    window._roofs_event = ExternalEvent.Create(_CallbackExternalEventHandler(
+        lambda uiapp: _roofs_changed(window, uiapp), "Froglet Roofs Changed"
     ))
     window._placed_event = ExternalEvent.Create(_CallbackExternalEventHandler(
         lambda uiapp: _refresh_placed_apartments(window, uiapp), "Froglet Placed Apartments"
@@ -2822,6 +3716,12 @@ def _refresh_footprint_pick_event(window):
     window._floor_pick_event = ExternalEvent.Create(_CallbackExternalEventHandler(
         lambda uiapp: _pick_floor_footprints(window, uiapp), "Froglet Pick Floor Footprints"
     ))
+    window._floor_group_event = ExternalEvent.Create(_CallbackExternalEventHandler(
+        lambda uiapp: _create_floor_group(window, uiapp), "Froglet Create Floor Group"
+    ))
+    window._areas_event = ExternalEvent.Create(_CallbackExternalEventHandler(
+        lambda uiapp: _recalculate_areas(window, uiapp), "Froglet Recalculate Areas"
+    ))
 
     try:
         _subscribe_created_views_live_update(window)
@@ -2832,6 +3732,7 @@ def _refresh_footprint_pick_event(window):
     # the stage, so "0. Ознайомлення" stays open.
     try:
         window._stage_quiet = True
+        window._view_rotate_event.Raise()      # (a plan that is open already gets its turn too: no ViewActivated comes for it)
         window._groups_event.Raise()
     except Exception as error:
         logger.warning("DKUI: не вдалося прочитати активний вид: %s", error)
@@ -2882,6 +3783,20 @@ def _flush_room_tags(uiapp):
             _debug_log(u"DKUI: позначки приведено до одних сімейств: {}".format(switched))
     except Exception:
         _debug_log(u"DKUI: сімейства позначок не вирівняно:\n```\n{}\n```".format(traceback.format_exc()))
+    try:                      # room tags (not the apartment's main one): inside their rooms, without leader lines
+        import room_tag_tidy
+
+        changed, skipped = room_tag_tidy.tidy_placed(uidoc.Document, (apartment_group_placement._APARTMENT_TAG_TYPE,))
+        if changed or skipped:
+            _debug_log(u"DKUI: позначки кімнат повернуто в кімнати: {}, не вдалося: {}".format(changed, skipped))
+    except Exception:
+        _debug_log(u"DKUI: позначки кімнат не вирівняно:\n```\n{}\n```".format(traceback.format_exc()))
+    try:                      # the apartments' main tags: inside their rooms, in rows round the building
+        import apartment_tags
+
+        apartment_tags.arrange_placed(uidoc.Document)
+    except Exception:
+        _debug_log(u"DKUI: марки квартир не поставлено в ряди:\n```\n{}\n```".format(traceback.format_exc()))
 
 
 def _active_design_option_problem(document):
@@ -3558,18 +4473,13 @@ def _request_apartment_placement(rvt_path, display_name):
         # valid Level for place_apartment_group's own required
         # parameter (the active view's, or the document's first) since
         # levelId is None here.
-        _debug_log(
-            "DKUI: «Запустити» натиснуто без обраної плями - "
-            "розміщую квартиру за замовчуванням у (0, 0, 0)."
+        # No spot, no placement: the place, the angle and the level come from a roof (a spot) only - nothing is placed at (0, 0, 0).
+        _debug_log("DKUI: «Запустити» натиснуто без обраної плями - квартиру не розміщено.")
+        forms.alert(
+            "Оберіть пляму (roof) для квартири: розташування й кут беруться тільки з неї.",
+            title="DKUI",
         )
-        placement = {
-            "alignMode": "footprintCenter",
-            "targetXFt": 0.0,
-            "targetYFt": 0.0,
-            "targetZFt": 0.0,
-            "angleRad": 0.0,
-            "levelId": None,
-        }
+        return
 
     if _selected_group["placements"]:
         # A footprint group is selected: one placement request per footprint,
@@ -3645,11 +4555,10 @@ ADDED_PART_CODES = ["AP", "NP"]
 
 APARTMENT_SORT_MODES = ["area-asc", "area-desc", "type-asc", "type-desc", "best-fit"]
 
-_CARD_WIDTH_BY_SIZE = {"s": 160, "m": 230, "l": 300}
-_CARD_COLUMNS_BY_SIZE = {"s": 5, "m": 3, "l": 2}
+_CARD_WIDTH_BY_SIZE = {"s": 160, "m": 300, "l": 600}      # (a rough target for the decoded picture only)
+_CARD_COLUMNS_BY_SIZE = {"s": 4, "m": 2, "l": 1}           # S - 4 cards in a row, M - 2 (the default), L - 1
+_DEFAULT_CARD_SIZE = "m"
 
-
-_FIXED_CARD_SIZE = "l"           # two cards in a row
 _FIXED_PAGE_SIZE = 12
 
 
@@ -3679,8 +4588,11 @@ def _read_filter_state(window):
     if window.SortComboBox.SelectedItem is not None:
         sort_mode = str(window.SortComboBox.SelectedItem.Tag)
 
-    # The size of the cards and the number on a page have no buttons any more: fixed.
-    card_size = _FIXED_CARD_SIZE
+    # The size of the cards is chosen with the S / M / L buttons beside the sorting; the number on a page has no buttons: fixed.
+    card_size = _DEFAULT_CARD_SIZE
+    for tag, radio in (("s", window.CardSizeSRadio), ("m", window.CardSizeMRadio), ("l", window.CardSizeLRadio)):
+        if bool(radio.IsChecked):
+            card_size = tag
     page_size = _FIXED_PAGE_SIZE
 
     return {
@@ -3996,6 +4908,25 @@ def _widen_filters(apartments, state, minimum):
     return result
 
 
+def _relax_added_part_for_through(window, type_value, window_placement):
+    """For a Наскрізне footprint: when the bank has no apartment with the picked room count, the through window placement and
+    the picked added part, both added parts are turned on (before any other parameter is relaxed). True if it did."""
+    if str(window_placement or u"") != "L" or not type_value or str(type_value) not in APARTMENT_TYPE_CODES:
+        return False
+    state = _read_filter_state(window)
+    trial = dict(state)
+    trial["areaMin"] = u""
+    trial["areaMax"] = u""
+    trial["dimWidth"] = u""
+    trial["dimLength"] = u""
+    trial["apartmentTypes"] = [str(type_value)]
+    if _filter_and_sort_apartments(window._all_apartments, trial)[0]:
+        return False
+    for button in (window.APAPToggle, window.APNPToggle):
+        button.IsChecked = True
+    return True
+
+
 def _add_closest_room_counts(window, type_value):
     """When the bank has NO apartment with the picked footprint's room count that
     also fits its window placement and added part (the filters are already set),
@@ -4086,6 +5017,10 @@ def _apply_footprint_payload(window, payload):
         for button in (window.APAPToggle, window.APNPToggle):
             button.IsChecked = (str(button.Tag) == str(ap_value))
 
+    # Наскрізне: no apartment with this room count and window placement and THIS added part - the first thing relaxed is the
+    # added part (both Присутня and Відсутня), the room count only after it.
+    both_added = _relax_added_part_for_through(window, type_value, wp_value)
+
     # No apartment with this room count, window placement and added part (e.g. no
     # 3к Рядове): the closest room count is added to the filter - 3к -> 2к.
     added_types = _add_closest_room_counts(window, type_value)
@@ -4134,6 +5069,8 @@ def _apply_footprint_payload(window, payload):
     _render_grid_now(window, save=True)
 
     room_count_note = u""
+    if both_added:
+        room_count_note += u" Наскрізних з такою доданою частиною немає - показано і з Присутньою, і з Відсутньою."
     if added_types:
         room_count_note = u" Квартир {}к з такими параметрами немає - додано {}к.".format(
             _APARTMENT_TYPE_SHORT_LABELS.get(str(type_value), type_value).rstrip(u"к"),
@@ -4183,7 +5120,7 @@ def _confirm_apartment(window, item, confirm_only=False):
 
     if getattr(window, "_floor", None):
         # Floor-layout mode: confirm (or, when complete, place everything).
-        if _floor_all_assigned(window) and not confirm_only:
+        if _floor_all_assigned(window) and not confirm_only and not _choice_pending(window):
             _run_floor_layout(window)
         else:
             _confirm_floor_choice(window, item, quiet=confirm_only and _floor_all_assigned(window))
@@ -4204,14 +5141,14 @@ def _apartment_tab_key(item):
 
 
 def _build_apartment_detail_tab_content(item, window):
-    """The content of one apartment's own Chrome-like detail tab - two
-    columns, matching the reference layout: LEFT is the card's own look
-    scaled up (big picture with its type/area badge overlaid top-left,
-    a divider, then the filename underneath - see _build_apartment_card),
-    RIGHT is a plain "Параметри:" list. Not interactive - selecting/
-    running a placement still only happens from the card grid on the
-    pinned "Банк квартир" tab."""
-    from System.Windows import Thickness, CornerRadius, TextWrapping, TextAlignment, HorizontalAlignment, VerticalAlignment, GridLength
+    """The content of one apartment's own Chrome-like detail tab, one column from top to bottom: the apartment's plan
+    (big, fills the upper part), a divider, the apartment's name, a divider, then the "Параметри:" list. Not
+    interactive - selecting/running a placement still only happens from the card grid on the pinned "Банк квартир"
+    tab (and the button at the bottom)."""
+    from System.Windows import (
+        Thickness, CornerRadius, TextWrapping, TextAlignment, HorizontalAlignment, VerticalAlignment, GridLength, GridUnitType,
+        Visibility,
+    )
     from System.Windows.Controls import (
         Border, StackPanel, TextBlock, Image, ScrollViewer, ScrollBarVisibility, Grid, ColumnDefinition,
     )
@@ -4219,20 +5156,31 @@ def _build_apartment_detail_tab_content(item, window):
 
     root = Grid()
     root.Margin = Thickness(14, 14, 14, 0)
-    # LEFT takes all remaining width, RIGHT (parameters) is a fixed 350px
-    # column docked to the window edge.
-    root.ColumnDefinitions.Add(ColumnDefinition(MinWidth=200))
-    root.ColumnDefinitions.Add(ColumnDefinition(Width=GridLength(24)))
-    root.ColumnDefinitions.Add(ColumnDefinition(Width=GridLength(450), MinWidth=250))
-
-    # ============ LEFT: picture (+ badge) fills the space, filename pinned to the bottom ============
+    # The plan takes all that is left above; the name and the parameters (with their dividers) stand together below it, against
+    # the line over "Запустити". (The rows / columns are made by _portrait / _landscape below.) The name is the handle: dragged,
+    # it makes the parameters' part smaller or bigger; the name and the parameters keep their size, they only move, and the part
+    # that no longer fits is hidden - hence the clipping cells.
     from System.Windows.Controls import RowDefinition
-    left = Grid()
-    left.RowDefinitions.Add(RowDefinition())
-    left.RowDefinitions.Add(RowDefinition(Height=GridLength.Auto))
-    bottom = StackPanel()
-    Grid.SetRow(bottom, 1)
+    right_inner = Grid()                                     # the name above the parameters
+    right_inner.RowDefinitions.Add(RowDefinition(Height=GridLength.Auto))
+    params_row = RowDefinition(Height=GridLength.Auto)
+    right_inner.RowDefinitions.Add(params_row)
+    name_block = StackPanel()
+    Grid.SetRow(name_block, 0)
+    right_inner.Children.Add(name_block)
+    params_cell = Grid()
+    params_cell.ClipToBounds = True
+    Grid.SetRow(params_cell, 1)
+    right_inner.Children.Add(params_cell)
+    params_holder = StackPanel()                             # (it gives the list all the height it wants: the cell cuts it)
+    params_holder.VerticalAlignment = VerticalAlignment.Top
+    params_cell.Children.Add(params_holder)
+    right_panel = Grid()
+    right_panel.ClipToBounds = True
+    right_panel.Children.Add(right_inner)
+    root.Children.Add(right_panel)
 
+    # ============ the plan (+ badge) fills the upper part ============
     image_overlay = Grid()
 
     image = Image()
@@ -4252,43 +5200,47 @@ def _build_apartment_detail_tab_content(item, window):
 
 
     Grid.SetRow(image_overlay, 0)
-    left.Children.Add(image_overlay)
+    root.Children.Add(image_overlay)
 
     divider = Border()
     divider.Height = 1
     divider.Background = _card_divider_brush()
-    divider.Margin = Thickness(0, 12, 0, 10)
-    bottom.Children.Add(divider)
+    divider.Margin = Thickness(0, 12, 0, 12)
+    name_block.Children.Add(divider)
 
+    # The name and "Параметри:" below it speak in the subtitle voice of the window (ColumnSubtitleStyle), in ink.
     file_label = TextBlock()
     file_label.Text = item.get("displayName") or item.get("name") or ""
-    file_label.FontFamily = _avr_display_font_family()
-    file_label.FontSize = 19
-    file_label.FontWeight = _semi_bold_weight()
+    file_label.Style = window.FindResource("ColumnSubtitleStyle")
+    file_label.Margin = Thickness(0)
+    file_label.Foreground = _selected_dark_brush()
     file_label.TextAlignment = TextAlignment.Center
     file_label.TextWrapping = TextWrapping.Wrap
-    bottom.Children.Add(file_label)
-    left.Children.Add(bottom)
+    name_grid = Grid()                           # (the name, and over it the thumb that is dragged: see below)
+    name_grid.Children.Add(file_label)
+    name_block.Children.Add(name_grid)
 
-    Grid.SetColumn(left, 0)
-    root.Children.Add(left)
+    divider_below = Border()
+    divider_below.Height = 1
+    divider_below.Background = _card_divider_brush()
+    divider_below.Margin = Thickness(0, 12, 0, 14)
+    name_block.Children.Add(divider_below)
 
-    # ============ RIGHT: "Параметри:" list ============
+    # ============ "Параметри:" list ============
     right = StackPanel()
     right.VerticalAlignment = VerticalAlignment.Top
 
     params_header = TextBlock()
     params_header.Text = u"Параметри:"
-    params_header.FontFamily = _avr_display_font_family()
-    params_header.FontWeight = _semi_bold_weight()
-    params_header.FontSize = 22
+    params_header.Style = window.FindResource("ColumnSubtitleStyle")
+    params_header.Foreground = _selected_dark_brush()
     params_header.Margin = Thickness(0, 0, 0, 14)
     right.Children.Add(params_header)
 
     def _param_row(label_text, value_text):
         row = Grid()
         row.Margin = Thickness(0, 0, 0, 8)
-        row.ColumnDefinitions.Add(ColumnDefinition(Width=GridLength(150)))
+        row.ColumnDefinitions.Add(ColumnDefinition(Width=GridLength(135)))
         row.ColumnDefinitions.Add(ColumnDefinition())
 
         label = TextBlock()
@@ -4339,30 +5291,138 @@ def _build_apartment_detail_tab_content(item, window):
     right_scroll.VerticalScrollBarVisibility = ScrollBarVisibility.Auto
     right_scroll.HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled
     right_scroll.Content = right
-    Grid.SetColumn(right_scroll, 2)
-    root.Children.Add(right_scroll)
+    right_scroll.MaxHeight = 480
+    params_holder.Children.Add(right_scroll)
 
-    # Draggable divider (same look as the main tab): a transparent 24px-wide
-    # GridSplitter as the grab area with a thin visible line centred on it.
-    from System.Windows.Controls import GridSplitter, GridResizeBehavior
-    from System.Windows.Media import SolidColorBrush, Color
-    splitter = GridSplitter()
-    splitter.Width = 24
-    splitter.HorizontalAlignment = HorizontalAlignment.Stretch
-    splitter.VerticalAlignment = VerticalAlignment.Stretch
-    splitter.Background = Brushes.Transparent
-    splitter.ResizeBehavior = GridResizeBehavior.PreviousAndNext
-    Grid.SetColumn(splitter, 1)
-    root.Children.Add(splitter)
+    # The layout follows the shape of the tab: taller than wide - the plan on top and the name with the parameters below it;
+    # wider than tall - the plan on the left and the name with the parameters on the right. The NAME is the handle (no other
+    # divider is added): drag it and the parameters' part gets smaller - even smaller than the list needs, what does not fit
+    # is hidden - or bigger; the name and the parameters do not change their size, they move (down / right).
+    from System import Double
+    from System.Windows.Controls import RowDefinition as _Row, ColumnDefinition as _Column
+    from System.Windows.Input import Cursors
 
-    divider_line = Border()
-    divider_line.Width = 2
-    divider_line.HorizontalAlignment = HorizontalAlignment.Center
-    divider_line.VerticalAlignment = VerticalAlignment.Stretch
-    divider_line.Background = SolidColorBrush(Color.FromRgb(0xC8, 0xCB, 0xCF))
-    divider_line.IsHitTestVisible = False
-    Grid.SetColumn(divider_line, 1)
-    root.Children.Add(divider_line)
+    separator = Border()                  # (a thin vertical line between the plan and the parameters: only side by side)
+    separator.Width = 1
+    separator.Background = _card_divider_brush()
+    separator.HorizontalAlignment = HorizontalAlignment.Left
+    separator.Visibility = Visibility.Collapsed
+    Grid.SetColumn(separator, 1)
+    root.Children.Add(separator)
+    # The name is dragged by a Thumb lying over it (it keeps the mouse itself, wherever the pointer goes, and the position is read
+    # against the tab's root, which does not move - the name does, along with the divider).
+    from System.Windows.Controls.Primitives import Thumb
+    from System.Windows.Input import Mouse
+    from System.Windows.Markup import XamlReader
+    file_label.IsHitTestVisible = False
+    file_label.HorizontalAlignment = HorizontalAlignment.Stretch
+    name_thumb = Thumb()
+    name_thumb.Template = XamlReader.Parse(
+        u'<ControlTemplate xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation" TargetType="Thumb">'
+        u'<Border Background="Transparent" /></ControlTemplate>')
+    name_grid.Children.Add(name_thumb)
+    min_plan = 80.0                       # the plan keeps at least this much (pixels)
+    min_visible = 90.0                    # the side column never gets narrower than this: the name stays there to be grabbed
+    column_margin = 16.0
+    layout = {"mode": None, "params_col": None, "fixed": None}
+    drag = {"on": False, "x": 0.0, "y": 0.0, "size": 0.0}
+
+    def _portrait():
+        layout["mode"] = "portrait"
+        root.RowDefinitions.Clear()
+        root.ColumnDefinitions.Clear()
+        root.RowDefinitions.Add(_Row(Height=GridLength(1.0, GridUnitType.Star), MinHeight=min_plan))      # 0: the plan
+        root.RowDefinitions.Add(_Row(Height=GridLength.Auto))                                              # 1: name + parameters
+        layout["params_col"], layout["fixed"] = None, None
+        params_row.Height = GridLength.Auto
+        Grid.SetRow(image_overlay, 0)
+        Grid.SetColumn(image_overlay, 0)
+        Grid.SetRow(right_panel, 1)
+        Grid.SetColumn(right_panel, 0)
+        right_panel.Margin = Thickness(0)
+        right_inner.Width = Double.NaN
+        right_inner.HorizontalAlignment = HorizontalAlignment.Stretch
+        divider.Visibility = Visibility.Visible
+        separator.Visibility = Visibility.Collapsed
+        name_thumb.Cursor = Cursors.SizeNS
+
+    def _landscape():
+        layout["mode"] = "landscape"
+        root.RowDefinitions.Clear()
+        root.ColumnDefinitions.Clear()
+        root.RowDefinitions.Add(_Row(Height=GridLength(1.0, GridUnitType.Star)))
+        root.ColumnDefinitions.Add(_Column(Width=GridLength(4.0, GridUnitType.Star), MinWidth=min_plan + 40.0))     # 0: the plan
+        # (the parameters take about a fifth of the tab, as wide as they need at least - until the name is dragged)
+        params_col = _Column(Width=GridLength(1.0, GridUnitType.Star), MinWidth=300)                                # 1: name + parameters
+        root.ColumnDefinitions.Add(params_col)
+        layout["params_col"], layout["fixed"] = params_col, None
+        params_row.Height = GridLength.Auto
+        Grid.SetRow(image_overlay, 0)
+        Grid.SetColumn(image_overlay, 0)
+        Grid.SetRow(right_panel, 0)
+        Grid.SetColumn(right_panel, 1)
+        Grid.SetRow(separator, 0)
+        right_panel.Margin = Thickness(column_margin, 0, 0, 0)
+        right_inner.Width = Double.NaN
+        right_inner.HorizontalAlignment = HorizontalAlignment.Stretch
+        divider.Visibility = Visibility.Collapsed
+        separator.Visibility = Visibility.Visible
+        name_thumb.Cursor = Cursors.SizeWE
+
+    def _started(sender, args):
+        try:
+            position = Mouse.GetPosition(root)
+            drag["x"], drag["y"] = position.X, position.Y
+            if layout["mode"] == "portrait":
+                drag["size"] = params_cell.ActualHeight
+            else:
+                drag["size"] = right_panel.ActualWidth + column_margin
+        except Exception:
+            _debug_log(u"DKUI: назву квартири не захоплено:\n```\n{}\n```".format(traceback.format_exc()))
+
+    def _dragged(sender, args):
+        # An exception out of a UI event is unhandled for WPF - and takes Revit down with it.
+        try:
+            position = Mouse.GetPosition(root)
+            if layout["mode"] == "portrait":
+                limit = max(0.0, root.ActualHeight - name_block.ActualHeight - min_plan)
+                params_row.Height = GridLength(max(0.0, min(limit, drag["size"] - (position.Y - drag["y"]))))
+            else:
+                column = layout["params_col"]
+                if layout["fixed"] is None:          # the name and the parameters keep the width they have now
+                    layout["fixed"] = right_panel.ActualWidth
+                    right_inner.Width = layout["fixed"]
+                    right_inner.HorizontalAlignment = HorizontalAlignment.Left
+                    column.MinWidth = 0
+                limit = max(min_visible, root.ActualWidth - min_plan - 40.0)
+                column.Width = GridLength(max(min_visible, min(limit, drag["size"] - (position.X - drag["x"]))))
+        except Exception:
+            _debug_log(u"DKUI: колонку параметрів квартири не зсунуто:\n```\n{}\n```".format(traceback.format_exc()))
+
+    name_thumb.DragStarted += _started
+    name_thumb.DragDelta += _dragged
+    _portrait()
+
+    def _fit_layout(sender, args):
+        try:
+            width, height = root.ActualWidth, root.ActualHeight
+            if width <= 0 or height <= 0:
+                return
+            mode = "portrait" if height > width else "landscape"
+            if mode != layout["mode"]:
+                if mode == "portrait":
+                    _portrait()
+                else:
+                    _landscape()
+            # (the list is as tall as it is, up to about half of the tab when the plan is above it, up to the column
+            # when it stands beside it: a longer one scrolls)
+            if layout["mode"] == "portrait":
+                right_scroll.MaxHeight = max(120.0, height * 0.55)
+            else:
+                right_scroll.MaxHeight = max(120.0, height - 110.0)
+        except Exception:
+            pass
+    root.SizeChanged += _fit_layout
 
     # Same position/size/style as RunButton on the "Банк квартир" tab: bottom-
     # right, 10px window margin, 8px above it.
@@ -4543,11 +5603,21 @@ def _attach_tab_drag_reorder(window, tab_item, close_button):
     from System.Windows import DragDrop, DragDropEffects, SystemParameters
     from System.Windows.Input import MouseButtonState
 
+    def _in_content(args):
+        # A press / move anywhere in the tab's CONTENT is routed through the TabItem as well (see _make_tab_middle_close_handler):
+        # dragging the name on the apartment's tab took the mouse away to a drag of the TAB after a few pixels.
+        return tab_item.Content is not None and _is_inside(args.OriginalSource, tab_item.Content)
+
     def _down(sender, args):
+        if _in_content(args):
+            _tab_drag["start"] = None
+            return
         _tab_drag["start"] = args.GetPosition(tab_item)
 
     def _move(sender, args):
         start = _tab_drag["start"]
+        if _in_content(args):
+            return
         if (
             start is None
             or args.LeftButton != MouseButtonState.Pressed
@@ -4587,11 +5657,39 @@ def _schedule_tab_overflow_update(window):
     )
 
 
+_MIN_TITLE_WIDTH = {True: 70.0, False: 44.0}      # the narrowest a tab's title is made (permanent tabs / apartment tabs)
+
+
+def _tab_label(tab):
+    """The TextBlock holding the title in a tab's header, or None."""
+    from System.Windows.Controls import TextBlock
+
+    try:
+        for child in tab.Header.Children:
+            if isinstance(child, TextBlock):
+                return child
+    except Exception:
+        pass
+    return None
+
+
+def _touch_tab(window, tab):
+    """Mark `tab` as the one used last (a tab that is opened or selected): when the strip is too narrow for all the tabs,
+    the most recently used ones stay in it and the ones used longest ago go into the drop-down list."""
+    recency = getattr(window, "_tab_recency", None)
+    if recency is None:
+        recency = window._tab_recency = {"counter": 0, "seq": {}}
+    recency["counter"] += 1
+    recency["seq"][tab] = recency["counter"]
+
+
 def _update_tab_overflow(window):
-    """Keep the tab strip to ONE row: tabs that do not fit are collapsed and
-    listed in the dropdown button at the top right. The selected tab is
-    always kept visible."""
-    from System.Windows import Visibility
+    """Keep the tab strip to ONE row, however wide the window is. Every tab may be made narrower (its title is cut, down to
+    a minimum); when even the narrowest tabs do not all fit, the ones used longest ago are collapsed and listed in the
+    dropdown button at the top right. The permanent tabs and the selected one always stay; a tab that has just been
+    opened is the selected one (and the most recently used), so it is always in the row."""
+    from System import Double
+    from System.Windows import Size, TextTrimming, Visibility
 
     if _overflow_state["busy"]:
         return
@@ -4601,39 +5699,73 @@ def _update_tab_overflow(window):
         items = list(control.Items)
         detail_tabs = [tab for tab in items if not _is_permanent_tab(window, tab)]
         permanent_tabs = [tab for tab in items if _is_permanent_tab(window, tab)]
+        selected = control.SelectedItem
+        if selected is not None:
+            recency = getattr(window, "_tab_recency", None)
+            if recency is None or recency["seq"].get(selected) != recency["counter"]:
+                _touch_tab(window, selected)
+        seq = getattr(window, "_tab_recency", {"seq": {}})["seq"]
 
-        # Natural width of each tab: DesiredSize from an unconstrained
-        # Measure. ActualWidth is NOT usable - while the strip is wrapped
-        # onto several rows, TabPanel stretches each tab to fill its row.
-        from System import Double
-        from System.Windows import Size
-
-        unbounded = Size(Double.PositiveInfinity, Double.PositiveInfinity)
-        widths = {}
+        # Every tab is measured as it would stand alone (its title as long as it may be): ActualWidth is NOT usable (a
+        # collapsed tab has none, and the strip stretches the tabs), so each is shown for the measure.
+        caps = getattr(window, "_tab_title_caps", None)
+        if caps is None:
+            caps = window._tab_title_caps = {}
+        labels = {}
         for tab in items:
             tab.Visibility = Visibility.Visible
+            label = _tab_label(tab)
+            labels[tab] = label
+            if label is not None:
+                if label not in caps:
+                    caps[label] = label.MaxWidth              # (150 for an apartment tab, unlimited for the permanent ones)
+                label.MaxWidth = caps[label]
+                label.TextTrimming = TextTrimming.CharacterEllipsis
+
+        unbounded = Size(Double.PositiveInfinity, Double.PositiveInfinity)
+        natural, title_width = {}, {}
+        for tab in items:
             tab.Measure(unbounded)
-            widths[tab] = tab.DesiredSize.Width
+            natural[tab] = tab.DesiredSize.Width
+            label = labels[tab]
+            title_width[tab] = label.DesiredSize.Width if label is not None else 0.0
 
-        available = control.ActualWidth - 18 - 180
-        used = sum(widths[tab] for tab in permanent_tabs)
-        selected = control.SelectedItem
+        def _narrowest_width(tab):
+            """The width of the tab with its title cut to the minimum."""
+            label = labels[tab]
+            if label is None:
+                return natural[tab]
+            narrowest = min(title_width[tab], _MIN_TITLE_WIDTH[bool(_is_permanent_tab(window, tab))])
+            return natural[tab] - title_width[tab] + narrowest
 
-        visible = set()
-        if selected in detail_tabs:
-            used += widths[selected]
-            visible.add(selected)
+        available = control.ActualWidth - 12 - 180          # (the strip's margins: ui.xaml, the TabPanel of MainTabControl)
+        if available <= 0:
+            available = float("inf")
 
-        for tab in detail_tabs:
-            if tab in visible:
-                continue
-            if used + widths[tab] <= available:
-                used += widths[tab]
-                visible.add(tab)
-
-        hidden_tabs = [tab for tab in detail_tabs if tab not in visible]
+        # Which detail tabs stay: the selected one, then the most recently used, while the narrowest tabs all fit.
+        shown_detail = [selected] if selected in detail_tabs else []
+        used = sum(_narrowest_width(tab) for tab in permanent_tabs) + sum(_narrowest_width(tab) for tab in shown_detail)
+        for tab in sorted((tab for tab in detail_tabs if tab not in shown_detail), key=lambda tab: -seq.get(tab, 0)):
+            if used + _narrowest_width(tab) <= available:
+                shown_detail.append(tab)
+                used += _narrowest_width(tab)
+        hidden_tabs = [tab for tab in detail_tabs if tab not in shown_detail]
+        shown = [tab for tab in items if tab not in hidden_tabs]
         for tab in hidden_tabs:
             tab.Visibility = Visibility.Collapsed
+
+        # The tabs that stay are as wide as they can be: when they do not fit, every title is made shorter by the same ratio.
+        if sum(natural[tab] for tab in shown) > available:
+            fixed = sum(natural[tab] - title_width[tab] for tab in shown)           # (padding, icon, the cross)
+            titles = sum(title_width[tab] for tab in shown)
+            budget = available - fixed
+            ratio = (budget / titles) if titles > 0 and budget > 0 else 0.0
+            for tab in shown:
+                label = labels[tab]
+                if label is None:
+                    continue
+                narrowest = _MIN_TITLE_WIDTH[bool(_is_permanent_tab(window, tab))]
+                label.MaxWidth = min(caps[label], max(narrowest, title_width[tab] * ratio))
 
         overflow_visibility = Visibility.Visible if hidden_tabs else Visibility.Collapsed
         window.TabOverflowButton.Visibility = overflow_visibility
@@ -4641,7 +5773,6 @@ def _update_tab_overflow(window):
         window._overflow_hidden_tabs = hidden_tabs
     finally:
         _overflow_state["busy"] = False
-
 
 def _wire_tab_overflow(window):
     from System.Windows.Controls import ContextMenu, MenuItem, TextBlock as _TB
@@ -4723,14 +5854,87 @@ def _wire_manual_link(window):
     window.ManualLink.MouseLeftButtonUp += _click
 
 
-def _fit_window_to_screen(window):
-    """The window opens at about 820 x 1000 but never taller than the screen's work area."""
+_RIGHT_EDGE_MARGIN = 12          # (device-independent pixels between the window and the edge of the screen)
+
+
+def _dock_to_right_edge(window, width=None, height=None):
+    """The window stands by the right edge of the screen's work area (a small gap from it), in the middle of that edge
+    (vertically)."""
     from System.Windows import SystemParameters
+
+    area = SystemParameters.WorkArea
+    window_width = width or window.ActualWidth or window.Width
+    window_height = height or window.ActualHeight or window.Height
+    window.Left = area.Right - window_width - _RIGHT_EDGE_MARGIN
+    window.Top = area.Top + max(0.0, (area.Height - window_height) / 2.0)
+
+
+def _build_stamp():
+    """Changes whenever any module of the plugin (the window's callbacks reach all of them) or the layout file (ui.xaml)
+    is changed."""
+    latest = 0
+    try:
+        for name in os.listdir(_LIB_DIR):
+            if name.endswith(".py"):
+                latest = max(latest, os.path.getmtime(os.path.join(_LIB_DIR, name)))
+    except Exception:
+        pass
+    try:
+        xaml = os.path.getmtime(os.path.join(BUNDLE_DIR, "ui.xaml"))
+    except Exception:
+        xaml = 0
+    return (latest, xaml)
+
+
+_BUILD_STAMP = _build_stamp()
+
+
+_WINDOW_EVENTS = tuple("_{}_event".format(name) for name in (
+    "footprint_pick floor_plan sections section_delete views_refresh groups group_select floor_no_layout open_view "
+    "floor_start view_rotate floor_cancel floor_mark room_tags occupancy placed edit floors floor_copy placed_paint "
+    "stair floor_clear floor_auto floor_pick floor_group").split())
+
+
+def _retire_window(window):
+    """A window made by an older version of the code is put away for good: the window of a session is only ever hidden
+    (never closed), so after the code changed its handlers, layout and tabs would stay the OLD ones - it is hidden, taken
+    off the taskbar and left behind, and a new one is made. Its Revit subscriptions (DocumentChanged, ViewActivated,
+    Idling) cannot be taken off, so what they act on is emptied: otherwise every automatic step ran once more for it (a
+    second "Work in Frogress" card)."""
+    for name in _WINDOW_EVENTS:
+        try:
+            setattr(window, name, None)
+        except Exception:
+            pass
+    for name, value in (("_floor", None), ("_floor_copy", None), ("_chosen_ids", None), ("_view_items", None),
+                        ("_zoom_on_activation", None), ("_created_view_ids", set())):
+        try:
+            setattr(window, name, value)
+        except Exception:
+            pass
+    for action in (
+        lambda: setattr(window, "ShowInTaskbar", False),
+        lambda: window.Hide(),
+        lambda: setattr(window, "Left", _OFFSCREEN_COORDINATE),
+        lambda: setattr(window, "Top", _OFFSCREEN_COORDINATE),
+    ):
+        try:
+            action()
+        except Exception:
+            pass
+
+
+def _fit_window_to_screen(window):
+    """The window opens narrow (700 x 1000, never taller than the screen's work area) against the right edge of the
+    screen, in the middle of it."""
+    from System.Windows import SystemParameters, WindowStartupLocation
 
     try:
         window.Height = min(window.Height, SystemParameters.WorkArea.Height - 30)
+        window.WindowStartupLocation = WindowStartupLocation.Manual          # (CenterScreen would put it back in the middle)
+        _dock_to_right_edge(window, window.Width, window.Height)
     except Exception:
-        pass
+        _debug_log(u"DKUI: вікно не притиснуто до правого краю:\n```\n{}\n```".format(traceback.format_exc()))
 
 
 def _wire_caption_buttons(window):
@@ -4842,19 +6046,26 @@ _STAGE_ACTIVE_COLOR = u"#171C21"
 _STAGE_DIMMED_COLOR = u"#B9BDC2"
 
 
+def _floor_complete(created, footprint_ids, occupied_ids):
+    """Every footprint of the active plan has its apartment."""
+    return bool(created) and bool(footprint_ids) and set(footprint_ids) <= set(occupied_ids)
+
+
 def _stage_for(created, footprint_ids, occupied_ids):
-    """The stage of the layout the user is at: 1 "Вибір поверху" (the second row of the window) - the active view is not a
-    plan Froglet made; 2 "Підбір планувань" (the third row) - it is one. (The geometry edits have no stage: they run by
-    themselves after a floor is laid out.)"""
+    """The stage of the layout the user is at: 1 "Вибір поверху" - the active view is not a plan Froglet made; 2 "Підбір
+    планувань" - it is one; 3 "Створення групи поверху" - and every footprint of it has its apartment. (The geometry edits
+    have no stage: they run by themselves after a floor is laid out.)"""
+    if _floor_complete(created, footprint_ids, occupied_ids):
+        return 3
     return 2 if created else 1
 
 
 def _stage_expanders(window):
-    return [window.ViewCreationExpander, window.FootprintExpander]
+    return [window.ViewCreationExpander, window.FootprintExpander, window.FloorGroupExpander]
 
 
 def _all_expanders(window):
-    """The rows of the tab, top to bottom: "1. Вибір поверху" and "2. Підбір планувань" (the stages)."""
+    """The rows of the tab, top to bottom: "1. Вибір поверху", "2. Підбір планувань", "3. Створення групи поверху"."""
     return _stage_expanders(window)
 
 
@@ -4902,7 +6113,8 @@ def _wire_stage_expanders(window):
 def _follow_bank_tab(window, created):
     """The "Банк квартир" tab comes next to "Розпланування поверху" when the active view becomes a plan Froglet made (the
     parameters of the footprint(s) chosen there fill its filters); the tab is not switched to. Only the CHANGE to a plan
-    opens it, so a tab the user closed stays closed until the next plan; it is not taken away when the view is left."""
+    opens it here (a tab the user closed also comes back when a footprint is chosen: `_select_group`,
+    `_pick_floor_footprints`, the single pick); it is not taken away when the view is left."""
     created = bool(created)
     if created == getattr(window, "_created_view", False):
         return
@@ -4923,6 +6135,62 @@ def _show_footprint_row(window, created):
         window.ViewCreationExpander.IsExpanded = True
 
 
+def _show_floor_group_row(window, shown):
+    """"3. Створення групи поверху" is in the window only while every footprint of the active plan has its apartment; it
+    goes again when one is deleted (and the second row opens, if the third was the open one)."""
+    from System.Windows import Visibility
+
+    visibility = Visibility.Visible if shown else Visibility.Collapsed
+    window.FloorGroupExpander.Visibility = visibility
+    window.StageDivider3.Visibility = visibility
+    if not shown and window.FloorGroupExpander.IsExpanded:
+        window.FloorGroupExpander.IsExpanded = False
+
+
+_FLOOR_GROUP_MADE_SUBTITLE = u"Групу поверху створено. Після змін на плані перерахуйте площі приміщень."
+
+
+def _sync_floor_group_buttons(window, document, view):
+    """While the floor of the plan has its group, "Створення групи поверху" gives its place to "Перерахування площ
+    приміщень". Runs in an API context. Never raises."""
+    try:
+        from System.Windows import Visibility
+
+        import floor_group
+
+        made = floor_group.exists(document, view)
+        if getattr(window, "_floor_group_subtitle", None) is None:
+            window._floor_group_subtitle = window.FloorGroupSubtitle.Text
+        window.FloorGroupSubtitle.Text = _FLOOR_GROUP_MADE_SUBTITLE if made else window._floor_group_subtitle
+        window.CreateFloorGroupButton.Visibility = Visibility.Collapsed if made else Visibility.Visible
+        window.RecalculateAreasButton.Visibility = Visibility.Visible if made else Visibility.Collapsed
+    except Exception:
+        _debug_log(u"DKUI: кнопки групи поверху не оновлено:\n```\n{}\n```".format(traceback.format_exc()))
+
+
+def _recalculate_areas(window, uiapp):
+    """"Перерахування площ приміщень": the areas and the apartment parameters of every room (apartment_areas), under the
+    "Work in Frogress" card. Runs in an API context."""
+    import apartment_areas
+
+    uidoc = uiapp.ActiveUIDocument
+    if uidoc is None:
+        return
+    card = _card()
+    shown = _card_start(card)
+    try:
+        result = apartment_areas.recalculate(uidoc.Document)
+    except Exception:
+        _debug_log(u"DKUI: площі не перераховано:\n```\n{}\n```".format(traceback.format_exc()))
+        result = {"done": False, "message": u"Площі не перераховано (докладніше в журналі)."}
+    finally:
+        if shown:
+            card.stop()
+    window.StatusText.Text = result["message"]
+    if not result["done"]:
+        forms.alert(result["message"], title="Froglet")
+
+
 def _follow_stage(window, created, footprint_ids, occupied_ids):
     """Open the list of the stage the user is at - only when the stage CHANGED, so a list the user opened by hand
     stays open until the next change (a plan made or opened, every footprint filled). Never raises."""
@@ -4934,6 +6202,10 @@ def _follow_stage(window, created, footprint_ids, occupied_ids):
         _show_footprint_row(window, bool(created))
     except Exception:
         _debug_log(u"DKUI: рядок «Підбір планувань» не показано:\n```\n{}\n```".format(traceback.format_exc()))
+    try:
+        _show_floor_group_row(window, _floor_complete(created, footprint_ids, occupied_ids))
+    except Exception:
+        _debug_log(u"DKUI: рядок «Створення групи поверху» не показано:\n```\n{}\n```".format(traceback.format_exc()))
     try:
         stage = _stage_for(created, footprint_ids, occupied_ids)
         previous = getattr(window, "_stage", None)
@@ -4978,10 +6250,40 @@ def _make_tab_middle_close_handler(window, tab_item, key):
     def _handler(sender, args):
         if args.ChangedButton != MouseButton.Middle:
             return
+        # Only the tab itself closes it, not what is shown inside it: a press anywhere in the tab's CONTENT (a card of the
+        # bank, say) is routed through the TabItem as well, and a wheel click on an apartment closed the bank tab.
+        if tab_item.Content is not None and _is_inside(args.OriginalSource, tab_item.Content):
+            return
         _close_detail_tab(window, tab_item, key)
         args.Handled = True
 
     return _handler
+
+
+def _is_inside(element, container):
+    """True when `element` is `container` or lies somewhere below it (the visual tree first, the logical one for the
+    parts of the content that are not visuals - a piece of text, for instance)."""
+    from System.Windows import LogicalTreeHelper
+    from System.Windows.Media import VisualTreeHelper
+
+    node = element
+    for _step in range(200):
+        if node is None:
+            return False
+        if node is container:
+            return True
+        parent = None
+        try:
+            parent = VisualTreeHelper.GetParent(node)
+        except Exception:
+            parent = None
+        if parent is None:
+            try:
+                parent = LogicalTreeHelper.GetParent(node)
+            except Exception:
+                parent = None
+        node = parent
+    return False
 
 
 def _open_apartment_detail_tab(window, item, activate):
@@ -5147,7 +6449,7 @@ def _build_apartment_card(item, card_size, is_selected, on_select, on_open_tab, 
     label.Margin = Thickness(6)
     label.TextWrapping = TextWrapping.Wrap
     label.TextAlignment = TextAlignment.Center
-    label.FontSize = 12
+    label.FontSize = 13.5
 
     stack.Children.Add(image_viewbox)
     stack.Children.Add(divider)
@@ -5191,17 +6493,15 @@ def _build_apartment_card(item, card_size, is_selected, on_select, on_open_tab, 
 
     card.MouseLeftButtonUp += _handle_click
 
-    # Middle click (mouse wheel button): open the apartment's own tab
-    # WITHOUT selecting the card for "Запустити" and
-    # WITHOUT switching to the new tab - same as a middle-click on a link
-    # opening a background tab in an actual browser. MouseLeftButtonUp
+    # Middle click (mouse wheel button): open the apartment's own tab and switch to it at once
+    # (the card is NOT selected for "Запустити"). MouseLeftButtonUp
     # above already handles the left button on its own dedicated event;
     # this one only ever reacts to the middle button.
     def _handle_middle_click(sender, args):
         from System.Windows.Input import MouseButton
         if args.ChangedButton == MouseButton.Middle:
             try:
-                on_open_tab(item, False)
+                on_open_tab(item, True)
             except Exception:
                 _debug_log(u"DKUI: вкладку квартири не відкрито:\n```\n{}\n```".format(traceback.format_exc()))
 
@@ -5333,11 +6633,11 @@ def _render_apartment_grid(window):
     window._card_by_path = {}
 
     # ApartmentGridPanel is a UniformGrid - forcing its Columns to the
-    # S/M/L target (5/3/2) makes every card's actual on-screen width
+    # S/M/L target (4/2/1) makes every card's actual on-screen width
     # exactly (row width / N), always spanning edge-to-edge, rather than
     # a WrapPanel's "however many fit at each card's own fixed pixel
     # width" reflow.
-    window.ApartmentGridPanel.Columns = _CARD_COLUMNS_BY_SIZE.get(state["cardSize"], 3)
+    window.ApartmentGridPanel.Columns = _CARD_COLUMNS_BY_SIZE.get(state["cardSize"], _CARD_COLUMNS_BY_SIZE[_DEFAULT_CARD_SIZE])
     page_size = state["pageSize"]
     total_items = len(filtered)
     total_pages = max(1, int(math.ceil(total_items / float(page_size))) if page_size else 1)
@@ -5381,6 +6681,9 @@ def _render_apartment_grid(window):
                     _selected_dark_brush() if selected else _avr_line_strong_brush()
                 )
         window.StatusText.Text = "Обрано: " + (item.get("displayName") or item.get("name") or "")
+        if _choice_pending(window):          # the apartment was clicked for the footprints chosen: "Підтвердити вибір" shows
+            window._card_clicked_for = frozenset(window._chosen_ids)
+            _sync_bank_run_buttons(window)
 
     def _on_card_open_tab(item, activate):
         _open_apartment_detail_tab(window, item, activate)
@@ -5533,7 +6836,7 @@ def _save_ui_state(window):
     config = load_config()
     state = _read_filter_state(window)
     config["sortMode"] = state["sortMode"]
-    config["cardSize"] = state["cardSize"]
+    config["cardSizeChoice"] = state["cardSize"]        # (not "cardSize": that key kept the old fixed "l", which was never a choice)
     config["pageSize"] = state["pageSize"]
     config["priorityOrder"] = window._priority_order
     save_config(config)
@@ -5578,7 +6881,7 @@ def _restore_ui_state(window, config):
     else:
         window.SortComboBox.SelectedIndex = 0
 
-    card_size = config.get("cardSize") or "m"
+    card_size = _DEFAULT_CARD_SIZE          # the window always opens with M (the choice made last time is not brought back)
     {"s": window.CardSizeSRadio, "m": window.CardSizeMRadio, "l": window.CardSizeLRadio}.get(
         card_size, window.CardSizeMRadio
     ).IsChecked = True
@@ -5618,6 +6921,12 @@ def show_apartment_selector():
         except Exception:
             existing_window = None
 
+    if existing_window is not None and getattr(existing_window, "_build_stamp", None) != _BUILD_STAMP:
+        # (made before the code or ui.xaml changed: it would go on with the old handlers and layout)
+        _debug_log("DKUI: show_apartment_selector() - the window of this session was made by an older version of the code; a new one is made.")
+        _retire_window(existing_window)
+        existing_window = None
+
     if existing_window is not None:
         try:
             _debug_log(
@@ -5627,19 +6936,11 @@ def show_apartment_selector():
             existing_window.Show()
 
             try:
-                from System.Windows import SystemParameters
-
-                work_area = SystemParameters.WorkArea
-                existing_window.Left = work_area.Left + max(
-                    0.0, (work_area.Width - existing_window.ActualWidth) / 2.0
-                )
-                existing_window.Top = work_area.Top + max(
-                    0.0, (work_area.Height - existing_window.ActualHeight) / 2.0
-                )
+                _dock_to_right_edge(existing_window)         # (against the right edge, in the middle of it, as at the first opening)
             except Exception as error:
                 _debug_log(
                     "DKUI: show_apartment_selector() - could not "
-                    "recentre the reused window: {}".format(error)
+                    "dock the reused window to the right edge: {}".format(error)
                 )
 
             try:
@@ -5689,6 +6990,24 @@ def show_apartment_selector():
     xaml_path = os.path.join(BUNDLE_DIR, "ui.xaml")
 
     class ApartmentSelectorWindow(forms.WPFWindow):
+
+        # The footprints chosen on the scheme. Every time the choice is dropped (set to nothing) the log says what dropped it:
+        # the choice must not go when the parameters of the bank are changed, and this shows who did it when it does.
+        @property
+        def _chosen_ids(self):
+            return self.__dict__.get("_chosen_ids_value")
+
+        @_chosen_ids.setter
+        def _chosen_ids(self, value):
+            old = self.__dict__.get("_chosen_ids_value")
+            if old and not value:
+                try:
+                    stack = u" <- ".join(
+                        u"{}:{}".format(entry[2], entry[1]) for entry in reversed(traceback.extract_stack(limit=7)[:-1]))
+                    _debug_log(u"DKUI: вибір плям знято ({}): {}".format(len(old), stack))
+                except Exception:
+                    pass
+            self.__dict__["_chosen_ids_value"] = value
 
         def __init__(self, xaml_source):
             forms.WPFWindow.__init__(self, xaml_source)
@@ -5751,8 +7070,17 @@ def show_apartment_selector():
             self._floor_parts = []
             self._floor_pick_event = None
             self._floor_auto_event = None
+            self._floor_group_event = None
+            self.CreateFloorGroupButton.Click += self._on_create_floor_group_click
+            self._areas_event = None
+            self.RecalculateAreasButton.Click += self._on_recalculate_areas_click
+            self._floor_group_log = None
+            self._floor_log_window = None
+            self.FloorGroupLogLink.MouseLeftButtonUp += self._on_floor_group_log_click
+            _install_status_log(self)
             self._floor_clear_event = None
             self._occupancy_event = None
+            self._roofs_event = None
             self._room_tags_event = None
             self._placed_event = None
             self._edit_event = None
@@ -5772,6 +7100,10 @@ def show_apartment_selector():
             self._roof_shown = {}
             self._display_chosen = set()
             self._pending_clear_ids = []
+            self._no_layout = {}
+            self._pending_no_layout_ids = []
+            self._floor_no_layout_event = None
+            _wire_scheme_button_flash(self)           # (first: the other handlers of these buttons come after it)
             self.AutoPickPlansButton.Click += self._on_auto_pick_plans_click
             self.AutoPickChosenButton.Click += self._on_auto_pick_chosen_click
             self.FloorRunButton.Click += self._on_floor_run_click
@@ -5782,6 +7114,8 @@ def show_apartment_selector():
             self._floor_cancel_event = None
             self._floor_mark_event = None
             self.SelectLevelSectionButton.Click += self._on_floor_plan_click
+            self._revit_handle = None
+            self.ConfirmRoofsButton.Click += self._on_confirm_roofs_click
             self._sections_event = None
             self._section_delete_event = None
             self._pending_section_delete = None
@@ -5878,7 +7212,7 @@ def show_apartment_selector():
             self._is_closed = True
 
         def _on_floor_run_click(self, sender, args):
-            if self._floor and self._floor["assigned"]:
+            if self._floor and _real_assigned(self._floor):
                 _run_floor_layout(self)
 
         def _on_placed_run_click(self, sender, args):
@@ -5897,6 +7231,17 @@ def show_apartment_selector():
             self._pending_edit_keys = keys
             self._edit_event.Raise()
 
+        def _on_floor_group_log_click(self, sender, args):
+            _show_floor_group_log(self)
+
+        def _on_create_floor_group_click(self, sender, args):
+            if self._floor_group_event is not None:
+                self._floor_group_event.Raise()
+
+        def _on_recalculate_areas_click(self, sender, args):
+            if self._areas_event is not None:
+                self._areas_event.Raise()
+
         def _on_auto_pick_plans_click(self, sender, args):
             self._auto_silent = False
             self._auto_scope = "all"                       # the rest of the footprints: those with no layout confirmed
@@ -5910,7 +7255,7 @@ def show_apartment_selector():
                 self._floor_auto_event.Raise()
 
         def _on_run_click(self, sender, args):
-            if self._floor and _floor_all_assigned(self):
+            if self._floor and _floor_all_assigned(self) and not _choice_pending(self):
                 _run_floor_layout(self)
                 return
 
@@ -5945,6 +7290,17 @@ def show_apartment_selector():
                 return
             self._floor_copy_event.Raise()
 
+        def _on_confirm_roofs_click(self, sender, args):
+            # Runs while Revit's choice of the footprints is going on: no Revit API here, only its "Finish" is pressed.
+            try:
+                import revit_finish
+
+                if self._revit_handle and revit_finish.press(self._revit_handle):
+                    return
+            except Exception:
+                _debug_log(u"DKUI: Finish у Revit не натиснуто:\n```\n{}\n```".format(traceback.format_exc()))
+            self.StatusText.Text = u"Кнопку Finish у Revit натиснути не вдалося - натисніть її в Revit."
+
         def _on_floor_plan_click(self, sender, args):
             if self._floor_plan_event is None:
                 forms.alert(
@@ -5970,6 +7326,7 @@ def show_apartment_selector():
             _request_grid_render(self)
 
     window = ApartmentSelectorWindow(xaml_path)
+    window._build_stamp = _BUILD_STAMP
 
     if dkui_bridge is not None:
         try:

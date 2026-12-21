@@ -14,7 +14,7 @@ OPERATIONS = [
     ("internal_walls", u"Вирівнювання внутрішніх стін квартири до меж плями", True),
     ("duplicate_walls", u"Видалення дублюючих міжквартирних стін", True),
     ("stair_core", u"Розташування сходово-ліфтового вузла", True),
-    ("apartment_areas", u"Квартирографія: площі та параметри кімнат (останній крок «Виправлення геометрії квартири та додавання сходово-ліфтового вузла»)", True),
+    ("apartment_areas", u"Квартирографія: площі та параметри кімнат (виконується при створенні групи поверху, коли кімнати вже закриті)", True),
     ("floor_slab", u"Перекриття 200 мм по всьому поверху (лише коли поверх розпланований повністю)", True),
 ]
 
@@ -98,6 +98,23 @@ def _tidy_room_tags(document, roof_ids, messages):
             import traceback
             import apartment_group_placement as agp
             agp._log(u"[EDIT ERROR] позначки кімнат: {}".format(traceback.format_exc()))
+        except Exception:
+            pass
+
+
+def _arrange_apartment_tags(document, messages):
+    """The apartments' main tags are made again after the walls moved: inside their rooms, in rows round the building
+    (apartment_tags). A failure is logged."""
+    try:
+        import apartment_tags
+        done = apartment_tags.arrange_placed(document)
+        if done:
+            messages.append(u"Марки квартир поставлено в ряди: {}.".format(done))
+    except Exception:
+        try:
+            import traceback
+            import apartment_group_placement as agp
+            agp._log(u"[EDIT ERROR] марки квартир: {}".format(traceback.format_exc()))
         except Exception:
             pass
 
@@ -204,6 +221,26 @@ def _tick(progress, name):
         raise Cancelled()
 
 
+def _final_mirror_pass(document, group_ids):
+    """The first thing a run does, while the apartments are still groups: with every apartment of the floor placed, the
+    backend says which of the ones that may still be mirrored (no added part) should be, judged on the whole floor.
+    Returns a message, or None when nothing was turned (or the backend could not be asked: logged, the run goes on)."""
+    import traceback
+
+    try:
+        import apartment_group_placement as agp
+        turned = agp.rebalance_all(document, group_ids)
+        if turned:
+            return u"Віддзеркалено квартир перед розгрупуванням (житлові кімнати проти сходів, кухня до кухні): {}.".format(turned)
+    except Exception:
+        try:
+            import apartment_group_placement as agp
+            agp._log(u"[EDIT ERROR] остаточне віддзеркалення квартир: {}".format(traceback.format_exc()))
+        except Exception:
+            pass
+    return None
+
+
 def run_many(uiapp, document, group_ids, keys, progress=None):
     """Run the ticked operations. Without the stair/lift core, "internal_walls"
     and "duplicate_walls" share ONE ungroup / regroup of the picked apartments
@@ -215,17 +252,19 @@ def run_many(uiapp, document, group_ids, keys, progress=None):
     names them and they are picked in Revit."""
     keys = list(keys)
     roof_ids = _picked_roofs(document, group_ids)         # (the wall steps regroup the apartments: find them by footprint)
+    mirror_note = _final_mirror_pass(document, group_ids)  # (before anything is ungrouped)
     try:
         messages = _run_many(uiapp, document, group_ids, [key for key in keys if key not in ("apartment_areas", "floor_slab")], progress)
-        if "apartment_areas" in keys:
-            _tick(progress, u"apartment_areas")
-            _run_areas(uiapp, document, messages, group_ids, roof_ids)
+        # («Квартирографія» is no longer the last step here: it runs when the floor's group is made, after every room is closed.)
         if "floor_slab" in keys:
             _tick(progress, u"floor_slab")
             _run_slab(uiapp, document, messages, roof_ids)
     except Cancelled:
         return [u"Геометрію не дотягнуто до кінця: роботу скасовано."]
+    if mirror_note:
+        messages.insert(0, mirror_note)
     _tidy_room_tags(document, roof_ids, messages)
+    _arrange_apartment_tags(document, messages)
     _report_unfitted(uiapp, document, messages)
     try:                       # what the status line says is in the log too (to check a run afterwards)
         import apartment_group_placement as agp

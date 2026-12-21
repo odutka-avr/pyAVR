@@ -112,6 +112,18 @@ def _set_true_north_orientation(document, view):
     return False
 
 
+def view_screen_angle(document, view):
+    """How much `view` is turned on the screen (radians, counter-clockwise): the project's Angle to True North in a True North
+    view, nothing in a Project North one. The scheme of the window is turned the same way."""
+    try:
+        orientation = view.get_Parameter(BuiltInParameter.PLAN_VIEW_NORTH)
+        if orientation is not None and orientation.AsInteger() == 1:
+            return _displayed_angle(document.ActiveProjectLocation)
+    except Exception:
+        pass
+    return 0.0
+
+
 def already_vertical(document, view, direction):
     """True if `direction` (the main side direction) already shows vertically
     in `view`. (Opposite directions are the same direction.)"""
@@ -151,83 +163,42 @@ def apply_rotation(document, view, direction):
     return angle, error
 
 
-_SHARED_DEG = 2.0               # a plan whose direction is this close to the screen's axes needs no new angle
-
-
-def off_axis_rad(shown):
-    """How far (radians, signed, within +-45 degrees) a direction shown at the angle `shown` is from the nearest
-    screen axis, vertical or horizontal."""
-    return (shown - math.pi / 2.0 + math.pi / 4.0) % (math.pi / 2.0) - math.pi / 4.0
-
-
-def fits_current_angle(document, direction, tolerance_deg=_SHARED_DEG):
-    """True when `direction` stands along a screen axis (vertical or horizontal) with the project's Angle to True
-    North as it is now - the plan then needs no turn of its own."""
-    try:
-        shown = direction + _displayed_angle(document.ActiveProjectLocation)
-        return abs(off_axis_rad(shown)) < math.radians(tolerance_deg)
-    except Exception:
-        return False
-
-
-def other_turned_plans(document, view):
-    """Whether any other plan Froglet made shows in True North: the project's Angle to True North turns ALL of
-    those at once, so changing it for `view` would turn (and crop away part of) them."""
-    from Autodesk.Revit.DB import ElementId, ViewPlan
-
-    import created_views
-
-    ids = set(element_id for element_id, _name in created_views.list_views(document))
-    for _sections, views, _key in created_views.list_section_views(document):
-        for element_id, _name, kind in views:
-            if kind == "plan":
-                ids.add(element_id)
-    try:
-        own = int(view.Id.Value)
-    except Exception:
-        own = int(view.Id.IntegerValue)
-    ids.discard(own)
-
-    for element_id in ids:
-        try:
-            other = document.GetElement(ElementId(element_id))
-            if not isinstance(other, ViewPlan):
-                continue
-            parameter = other.get_Parameter(BuiltInParameter.PLAN_VIEW_NORTH)
-            if parameter is not None and parameter.AsInteger() == 1:
-                return True
-        except Exception:
-            continue
-    return False
-
-
 def rotate_view(document, view, direction):
-    """Turn `view` so that `direction` shows vertically - without turning the plans made before.
+    """Turn `view` so that `direction` shows vertically.
 
-    The turn is the project's Angle to True North, which every True North plan shares. So: a plan that already
-    stands right is left alone; one whose direction already lies along a screen axis with the angle as it is
-    (e.g. the same building, another floor) only gets True North; a plan that would need ANOTHER angle gets it
-    only when no other Froglet plan is turned by it - otherwise it is left as it is (shown with the angle the
-    earlier plans have) and the reason goes to the log. Must run inside an open Transaction.
-    Returns "same", "shared", "rotated" or "skipped"."""
+    The turn is the project's Angle to True North, which every True North plan shares: the angle is set exactly for
+    THIS plan, now and every time it is opened again (`rotate_on_entry`); the other plans get their own when they are
+    opened. A plan that already stands right is left alone. Must run inside an open Transaction. Returns "same" or
+    "rotated"."""
     if already_vertical(document, view, direction):
         return "same"
-    if fits_current_angle(document, direction):
-        _set_true_north_orientation(document, view)
-        _log(u"напрямок сторін {:.2f}° уже лежить вздовж осі екрана при поточному куті - кут не змінено.".format(
-            math.degrees(direction)))
-        return "shared"
-    try:
-        protected = other_turned_plans(document, view)
-    except Exception:
-        _log(u"інші плани Froglet не перевірено: {}".format(traceback.format_exc()))
-        protected = False
-    if protected:
-        _log(u"основний напрямок сторін {:.2f}° потребує іншого кута до True North, але його змінити не можна: "
-             u"він повертає всі інші плани Froglet. План лишено з поточним кутом.".format(math.degrees(direction)))
-        return "skipped"
     apply_rotation(document, view, direction)
     return "rotated"
+
+
+def rotate_on_entry(document, view, direction, roofs):
+    """Turn the plan being opened to its own `direction`, then fit its crop to `roofs` in the turned axes. A plan that
+    stands right already is left alone. Runs in an API context; opens the transactions itself. Returns "same" or
+    "rotated"."""
+    from Autodesk.Revit.DB import Transaction
+
+    import floor_plan_creation
+
+    if already_vertical(document, view, direction):
+        return "same"
+    transaction = Transaction(document, u"Froglet: поворот виду")
+    transaction.Start()
+    try:
+        state = rotate_view(document, view, direction)
+        document.Regenerate()
+        transaction.Commit()
+    except Exception:
+        if transaction.HasStarted() and not transaction.HasEnded():
+            transaction.RollBack()
+        raise
+    if state == "rotated" and roofs:
+        floor_plan_creation.fit_crop_after_rotation(document, view, roofs)
+    return state
 
 
 _CROP_OFFSET_FT = 3000.0 / 304.8      # the crop is the footprints' extents grown by 3000 mm

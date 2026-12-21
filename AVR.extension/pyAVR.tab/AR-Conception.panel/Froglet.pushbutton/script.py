@@ -19,6 +19,7 @@ BUNDLE_DIR = os.path.dirname(__file__)
 PANEL_DIR = os.path.dirname(BUNDLE_DIR)
 EXTENSION_DIR = os.path.dirname(os.path.dirname(PANEL_DIR))
 EXTENSION_LIB_DIR = os.path.join(EXTENSION_DIR, "lib")
+
 FROGLET_LIB_DIR = os.path.join(EXTENSION_LIB_DIR, "froglet")
 
 if FROGLET_LIB_DIR not in sys.path:

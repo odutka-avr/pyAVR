@@ -60,11 +60,16 @@ class _RoofSelectionFilter(ISelectionFilter):
 
 
 def _notify(title, text):
-    """Our own message: pyRevit's alert, not a Revit TaskDialog (a TaskDialog is answered by itself while a Froglet event runs:
-    revit_quiet)."""
-    from pyrevit import forms
+    """Our own message: a WPF message box. Not a Revit TaskDialog and not pyRevit's alert - both are Revit dialogs that
+    revit_quiet answers with OK at once while a Froglet event runs (the message was closed before it was read)."""
+    try:
+        from System.Windows import MessageBox, MessageBoxButton, MessageBoxImage
 
-    forms.alert(text, title=title)
+        MessageBox.Show(text, title, MessageBoxButton.OK, MessageBoxImage.Warning)
+    except Exception:
+        from pyrevit import forms
+
+        forms.alert(text, title=title)
 
 
 def _element_name(element):
@@ -299,10 +304,50 @@ def _roofs_on_level(document, level, picked_roof):
     return roofs
 
 
+def _corridor_direction(document, roofs):
+    """Direction (radians) the long sides of the МЗК (corridor) roofs AMONG `roofs` run in, or None when there are none. The corridor
+    is the spine of the floor and its long walls are straight and fixed, while the sketches of the apartment footprints are drawn
+    a few degrees apart: the plan stands upright by the corridor (a direction taken from the footprints jumped by 3 degrees between
+    runs, as the footprints of one floor are not quite parallel)."""
+    try:
+        import apartment_groups
+        import stair_core
+        import view_rotation
+
+        picker = apartment_groups._picker()
+        picker.doc = document
+        polygons = []
+        for roof in roofs:
+            try:
+                type_name = str(picker._element_name(document.GetElement(roof.GetTypeId())) or u"").strip().lower()
+                if picker._MZK_TYPE_NAME_SUBSTRING not in type_name or stair_core._is_core_type(type_name):
+                    continue
+                polygon, _z = picker._bottom_footprint(roof)
+                if polygon and len(polygon) >= 3:
+                    polygons.append(polygon)
+            except Exception:
+                continue
+        if not polygons:
+            return None
+        return view_rotation.dominant_direction_rad(polygons)
+    except Exception:
+        return None
+
+
 def _main_footprint_direction(document, level, picked_roof):
-    """Direction (radians) most side length of the apartment footprints on
-    `level` runs in, or None. Only the apartment roof types count (see
+    """Direction (radians) the plan is turned by: the corridor's (_corridor_direction), else the one most side length of the
+    apartment footprints on `level` runs in, or None. Only the apartment roof types count (see
     _APARTMENT_ROOF_TYPE_NAMES), the picked roof among them."""
+    level_roofs = []
+    for roof in FilteredElementCollector(document).OfCategory(BuiltInCategory.OST_Roofs).WhereElementIsNotElementType():
+        try:
+            if roof.LevelId == level.Id:
+                level_roofs.append(roof)
+        except Exception:
+            continue
+    corridor = _corridor_direction(document, level_roofs)
+    if corridor is not None:
+        return corridor
     try:
         import apartment_groups
         import view_rotation
@@ -326,7 +371,12 @@ def _main_footprint_direction(document, level, picked_roof):
 
 
 def _footprints_direction(document, roofs):
-    """Direction (radians) most side length of the given roofs' footprints runs in, or None."""
+    """Direction (radians) the plan of the given roofs is turned by, taken from THESE roofs only (not from the rest of
+    their level): the corridor's among them (_corridor_direction), else the one most side length of their footprints
+    runs in, or None."""
+    corridor = _corridor_direction(document, roofs)
+    if corridor is not None:
+        return corridor
     try:
         import apartment_groups
         import view_rotation
@@ -557,9 +607,126 @@ def _roofs_to_hide(document, view, keep_ids):
     return to_hide
 
 
-def _let_user_choose_roofs(uidoc, document, view):
+_OVERLAP_SHARE = 0.1              # a roof that goes onto another by this much of the smaller one's volume (10 %) overlaps it
+
+
+def _roof_solid(roof):
+    """The roof's biggest solid (Fine detail), or None."""
+    from Autodesk.Revit.DB import GeometryInstance, Options, Solid
+
+    options = Options()
+    options.ComputeReferences = False
+    try:
+        options.DetailLevel = ViewDetailLevel.Fine
+    except Exception:
+        pass
+    best = None
+    stack = [roof.get_Geometry(options)]
+    while stack:
+        current = stack.pop()
+        if current is None:
+            continue
+        for item in current:
+            if isinstance(item, Solid):
+                try:
+                    if item.Volume > 1e-9 and (best is None or item.Volume > best.Volume):
+                        best = item
+                except Exception:
+                    continue
+            elif isinstance(item, GeometryInstance):
+                try:
+                    stack.append(item.GetInstanceGeometry())
+                except Exception:
+                    continue
+    return best
+
+
+def _overlap_volume(first, second):
+    """The volume the two solids share (0 when they do not meet or the operation fails)."""
+    from Autodesk.Revit.DB import BooleanOperationsType, BooleanOperationsUtils
+
+    try:
+        shared = BooleanOperationsUtils.ExecuteBooleanOperation(first, second, BooleanOperationsType.Intersect)
+        return shared.Volume if shared is not None else 0.0
+    except Exception:
+        return 0.0
+
+
+def _remove_overlapping_roofs(document, picked):
+    """`picked`: [(id, roof)]. Every pair of roofs that lie largely on one another (the shared volume is _OVERLAP_SHARE of the smaller
+    one or more): the SMALLER roof is deleted - ungrouped first when it is in a group. Returns the ids deleted."""
+    items = []
+    for roof_id, roof in picked:
+        if roof is None:
+            continue
+        try:
+            solid = _roof_solid(roof)
+        except Exception:
+            solid = None
+        if solid is not None:
+            items.append((roof_id, roof, solid))
+
+    doomed = {}                                   # id -> (roof, the roof it lies on)
+    for index, (first_id, first, first_solid) in enumerate(items):
+        for second_id, second, second_solid in items[index + 1:]:
+            if first_id in doomed or second_id in doomed:
+                continue
+            smaller = min(first_solid.Volume, second_solid.Volume)
+            if smaller <= 1e-9 or _overlap_volume(first_solid, second_solid) < _OVERLAP_SHARE * smaller:
+                continue
+            if abs(first_solid.Volume - second_solid.Volume) <= 1e-6 * max(first_solid.Volume, second_solid.Volume):
+                loser, keeper = (first_id, second_id) if first_id > second_id else (second_id, first_id)   # same size: the older stays
+            elif first_solid.Volume < second_solid.Volume:
+                loser, keeper = first_id, second_id
+            else:
+                loser, keeper = second_id, first_id
+            doomed[loser] = (dict((i, r) for i, r, _s in items)[loser], keeper)
+
+    if not doomed:
+        return set()
+
+    transaction = Transaction(document, u"Froglet: накладені плями")
+    transaction.Start()
+    deleted, ungrouped = set(), 0
+    try:
+        for roof_id, (roof, keeper) in doomed.items():
+            try:
+                group_id = roof.GroupId
+                if group_id is not None and group_id != ElementId.InvalidElementId:
+                    group = document.GetElement(group_id)
+                    if group is not None:
+                        group.UngroupMembers()
+                        ungrouped += 1
+                document.Delete(ElementId(int(roof_id)))
+                deleted.add(roof_id)
+                _log_view(u"пляму Id {} видалено: вона лежить на плямі Id {} і менша за неї.".format(roof_id, keeper))
+            except Exception:
+                import traceback
+                _log_view(u"пляму Id {} не видалено: {}".format(roof_id, traceback.format_exc()))
+        transaction.Commit()
+    except Exception:
+        transaction.RollBack()
+        raise
+    _log_view(u"накладені плями: видалено {}, груп розгруповано {}.".format(len(deleted), ungrouped))
+    return deleted
+
+
+def _tell(progress, share):
+    """`share` of the plan's preparation is done (the caller's progress card). Never raises."""
+    if progress is None:
+        return
+    try:
+        progress(share)
+    except Exception:
+        pass
+
+
+def _let_user_choose_roofs(uidoc, document, view, progress=None, picking=None):
     """Let the user pick one or many roofs (hover + click one by one, then
-    Finish), then hide every other roof in the view. Esc keeps all roofs."""
+    Finish), then hide every other roof in the view. Esc keeps all roofs.
+    `progress` is first called when the choosing is over - never during it.
+    `picking(True / False)` tells when Revit's "Finish" is there to be pressed."""
+    _tell(picking, True)
     try:
         references = uidoc.Selection.PickObjects(
             ObjectType.Element,
@@ -567,15 +734,47 @@ def _let_user_choose_roofs(uidoc, document, view):
             u"Виберіть пляму/плями для роботи (клікайте по черзі), потім натисніть «Готово»",
         )
     except OperationCanceledException:
+        _tell(progress, 0.0)                    # (every footprint stays: the preparation goes on)
         return
+    finally:
+        _tell(picking, False)
+    _tell(progress, 0.0)
 
     chosen = set(reference.ElementId.IntegerValue for reference in references)
     if not chosen:
         return
 
+    # Roofs that lie (largely) on one another are one spot: the smaller one goes (its group is ungrouped first).
+    picked = [(reference.ElementId.IntegerValue, document.GetElement(reference)) for reference in references]
+    try:
+        removed_ids = _remove_overlapping_roofs(document, picked)
+    except Exception:
+        import traceback
+        _log_view(u"накладені плями не перевірено: {}".format(traceback.format_exc()))
+        removed_ids = set()
+    chosen -= removed_ids
+    if not chosen:
+        return
+    picked = [(roof_id, roof) for roof_id, roof in picked if roof_id in chosen]
+    _tell(progress, 0.1)
+
+    # The picked outlines are prepared for work: small steps and slivers are taken out (a changed roof is a new one).
+    try:
+        import footprint_cleanup
+
+        replaced = footprint_cleanup.clean_roofs(document, [roof for _roof_id, roof in picked])
+        # (a roof whose change was rolled back is read from the document again)
+        picked = [(replaced[roof_id].Id.IntegerValue, replaced[roof_id]) if roof_id in replaced
+                  else (roof_id, document.GetElement(ElementId(roof_id))) for roof_id, _roof in picked]
+        chosen = set(roof_id for roof_id, _roof in picked)
+    except Exception:
+        import traceback
+        _log_view(u"контури плям не виправлено: {}".format(traceback.format_exc()))
+    _tell(progress, 0.3)
+
     to_hide = _roofs_to_hide(document, view, chosen)
 
-    chosen_roofs = [document.GetElement(reference) for reference in references]
+    chosen_roofs = [roof for _roof_id, roof in picked]
 
     # The plan is turned for the roofs the user picked to work with (the direction
     # most of THEIR sides run in), then the crop is fitted to them in the turned axes.
@@ -597,7 +796,7 @@ def _let_user_choose_roofs(uidoc, document, view):
         if direction is not None:
             try:
                 import view_rotation
-                if view_rotation.rotate_view(document, view, direction) in ("rotated", "shared"):
+                if view_rotation.rotate_view(document, view, direction) == "rotated":
                     document.Regenerate()
             except Exception:
                 import traceback
@@ -609,10 +808,27 @@ def _let_user_choose_roofs(uidoc, document, view):
         transaction.Commit()
     except Exception:
         transaction.RollBack()
+    _remember_rotation(document, view, direction, chosen_roofs)
     fit_crop_after_rotation(document, view, chosen_roofs)
 
 
-def create_typical_floor_plan(uiapp):
+def _remember_rotation(document, view, direction, roofs):
+    """The plan's own turn, kept to be applied again whenever the plan is opened (created_views). Never raises."""
+    if direction is None:
+        return
+    try:
+        import created_views
+
+        created_views.set_rotation(document, view, direction, roofs)
+    except Exception:
+        import traceback
+        _log_view(u"кут повороту плану не запам'ятовано: {}".format(traceback.format_exc()))
+
+
+def create_typical_floor_plan(uiapp, progress=None, prepare=None, picking=None):
+    """`progress(share)` is called from the moment the user has chosen the footprints; `prepare(view)` finishes the plan's
+    preparation once it is ready in Revit - before any message to the user. `picking(True / False)`: see
+    _let_user_choose_roofs."""
     uidoc = uiapp.ActiveUIDocument
     if uidoc is None:
         return
@@ -666,7 +882,7 @@ def create_typical_floor_plan(uiapp):
             # Before the crop is fitted: the crop box follows the view's turn.
             try:
                 import view_rotation
-                if view_rotation.rotate_view(document, view, main_direction) in ("rotated", "shared"):
+                if view_rotation.rotate_view(document, view, main_direction) == "rotated":
                     document.Regenerate()
             except Exception:
                 import traceback
@@ -687,6 +903,8 @@ def create_typical_floor_plan(uiapp):
             created_views.record(document, view)
         except Exception:
             pass
+        # The turn by the level; the roofs the user picks next replace it (_let_user_choose_roofs).
+        _remember_rotation(document, view, main_direction, _roofs_on_level(document, level, roof))
     except Exception as error:
         transaction.RollBack()
         _notify(_TITLE, u"Не вдалося створити план: {}".format(error))
@@ -698,9 +916,96 @@ def create_typical_floor_plan(uiapp):
         pass
 
     _hide_everything_but_roofs(document, view)
-    _let_user_choose_roofs(uidoc, document, view)
+    _let_user_choose_roofs(uidoc, document, view, progress, picking)
+    _tell(progress, 0.4)
     _fade_other_roofs(document, view)
+    _dimension_footprints(document, view)
     _zoom_to_fit(uidoc, view)
+    _tell(progress, 0.45)
+    if prepare is not None:
+        prepare(view)
+    try:
+        _report_missing_core(uiapp, uidoc, document, view, level)
+    except Exception:
+        import traceback
+        _log_view(u"перевірку сходово-ліфтового вузла не виконано: {}".format(traceback.format_exc()))
+
+
+def _dimension_footprints(document, view):
+    """The sizes of the footprints on the new plan, tied to their roofs (footprint_dimensions) - after the outlines were
+    fixed and the plan turned. Never raises: a plan without them is still a plan."""
+    try:
+        import footprint_dimensions
+
+        footprint_dimensions.create(document, view)
+    except Exception:
+        import traceback
+        _log_view(u"розміри плям не поставлено: {}".format(traceback.format_exc()))
+
+
+def _report_missing_core(uiapp, uidoc, document, view, level):
+    """When the level of the new plan has no stair/lift core roof ("сходово-ліфтовий вузол") the user is told so: «Відсутній
+    сходово-ліфтовий вузол.» And when the level has two or more МЗК roofs, the one with 4 sides of which 1 or 2 are exterior is
+    selected in Revit (shown in the plan again when the choice of footprints hid it)."""
+    import apartment_groups
+    import backend_api
+    import stair_core
+
+    picker = apartment_groups._picker()
+    picker.doc = document
+    roofs = []                                            # (id, type name, polygon): every roof of the level
+    for roof in FilteredElementCollector(document).OfCategory(BuiltInCategory.OST_Roofs).WhereElementIsNotElementType():
+        try:
+            if _id_of(_roof_level(document, roof).Id) != _id_of(level.Id):
+                continue
+            type_name = str(picker._element_name(document.GetElement(roof.GetTypeId())) or u"").strip().lower()
+            polygon, _z = picker._bottom_footprint(roof)
+        except Exception:
+            continue
+        roofs.append((_id_of(roof.Id), type_name, polygon))
+
+    if any(stair_core._is_core_type(type_name) for _rid, type_name, _p in roofs):
+        return                                            # (the level has its core roof)
+
+    text = u"Відсутній сходово-ліфтовий вузол"
+    # The МЗК that can be the place of the core: one that touches the footprints of this plan (the ones left visible), has 4 sides and
+    # 1 or 2 exterior sides. With two or more МЗК on the level ONE such is selected.
+    visible = set()
+    for roof in FilteredElementCollector(document, view.Id).OfCategory(BuiltInCategory.OST_Roofs).WhereElementIsNotElementType():
+        visible.add(_id_of(roof.Id))
+    spots = [p for rid, type_name, p in roofs if rid in visible and p and len(p) >= 3
+             and picker._MZK_TYPE_NAME_SUBSTRING not in type_name]
+    mzk = [item for item in roofs if picker._MZK_TYPE_NAME_SUBSTRING in item[1] and item[2] and len(item[2]) >= 3]
+    chosen = None
+    if len(mzk) >= 2:
+        for roof_id, _type, polygon in sorted(mzk, key=lambda item: item[0]):
+            if spots and min(stair_core._polygon_gap(polygon, spot) for spot in spots) > 1.0:
+                continue                                    # (not next to the footprints of this plan)
+            others = [p for rid, _t, p in roofs if rid != roof_id and p and len(p) >= 3]
+            try:
+                exterior = len(backend_api.classify_footprint(polygon, others, [])["outsideSides"])
+            except Exception:
+                continue
+            if len(polygon) == 4 and exterior in (1, 2):
+                chosen = roof_id
+                break
+    if chosen is not None:
+        ids = List[ElementId]()
+        ids.Add(ElementId(int(chosen)))
+        transaction = Transaction(document, u"Froglet: показати МЗК")
+        transaction.Start()
+        try:
+            try:
+                view.UnhideElements(ids)
+            except Exception:
+                pass
+            transaction.Commit()
+        except Exception:
+            transaction.RollBack()
+        uidoc.Selection.SetElementIds(ids)
+        text += u". Виділено потенційний"
+    _log_view(text)
+    _notify(_TITLE, text)
 
 
 def _zoom_to_fit(uidoc, view):
@@ -763,7 +1068,7 @@ def create_section_plan(document, level, roofs, label, levels_note=None):
         if direction is not None:
             try:
                 import view_rotation
-                if view_rotation.rotate_view(document, view, direction) in ("rotated", "shared"):
+                if view_rotation.rotate_view(document, view, direction) == "rotated":
                     document.Regenerate()
             except Exception:
                 pass
@@ -773,6 +1078,7 @@ def create_section_plan(document, level, roofs, label, levels_note=None):
             transaction.RollBack()
         raise
 
+    _remember_rotation(document, view, direction, roofs)
     fit_crop_after_rotation(document, view, roofs)
     _hide_everything_but_roofs(document, view)
 

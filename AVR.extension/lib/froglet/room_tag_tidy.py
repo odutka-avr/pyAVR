@@ -1,13 +1,12 @@
 # -*- coding: utf-8 -*-
-"""Room tags of the placed apartments that ended up away from their rooms: no leader, on the middle of the room.
+"""Room tags of the placed apartments: always inside their own rooms, without a leader line (on the middle of the room).
 
-The tags come with the apartment as the file's attached "T" detail group (copied, not rebuilt) and are
-left as they are. Some end up away from their rooms, with the leader line on. At the end of "Запустити"
-every tag of the picked apartments' rooms whose head is NOT inside its room gets its leader turned off
-and its head put on the middle of the room; a tag that stands in its room is not touched. The framed
-apartment tag ("П_Без площ з коефіцієнтами") is left alone: it stands outside the apartment with a
-leader on purpose.
-Runs on IronPython 2.7 (pyRevit) and CPython 3 (the tests); only tidy() touches Revit.
+The tags come with the apartment as the file's attached "T" detail group (copied, not rebuilt); in some files they stand
+away from their rooms, with the leader on. They are tidied in the apartment's file in memory before the paste
+(tidy_source), the loose ones again right after a placement (tidy_placed), and all of them at the end of "Запустити" and
+of the floor group. The framed apartment tag ("П_Без площ з коефіцієнтами") is left alone: it stands outside the
+apartment with a leader on purpose (apartment_tags puts it in place).
+Runs on IronPython 2.7 (pyRevit) and CPython 3 (the tests); only the functions below "Revit side" touch Revit.
 """
 
 
@@ -139,6 +138,11 @@ def unify_families(document, room_ids, families=CANONICAL_TAG_FAMILIES):
 def unify_placed(document):
     """unify_families for the rooms of every apartment Froglet has placed in the project (run after each placement, so the tags are
     right at once, whatever the apartment's file brought). Returns how many tags were switched."""
+    room_ids = _placed_room_ids(document)
+    return unify_families(document, room_ids) if room_ids else 0
+
+
+def _placed_room_ids(document):
     import placed_apartments
     from Autodesk.Revit.DB import ElementId
     from Autodesk.Revit.DB.Architecture import Room
@@ -151,7 +155,7 @@ def unify_placed(document):
         for member_id in group.GetMemberIds():
             if isinstance(document.GetElement(member_id), Room):
                 room_ids.add(member_id.IntegerValue)
-    return unify_families(document, room_ids) if room_ids else 0
+    return room_ids
 
 
 def _outline(room):
@@ -169,10 +173,66 @@ def _outline(room):
     return best
 
 
-def tidy(document, room_ids, keep_type_names=()):
+def _in_group(tag):
+    try:
+        return tag.GroupId.IntegerValue > 0
+    except Exception:
+        return False
+
+
+def _put_without_leader(document, tag, target):
+    """The tag on `target` with no leader. Revit refuses to take the leader off a tag standing outside its room: such a
+    one is moved there first and loses the leader afterwards."""
+    from Autodesk.Revit.DB import ElementTransformUtils, XYZ
+
+    try:
+        tag.HasLeader = False
+        tag.TagHeadPosition = target
+        return
+    except Exception:
+        pass
+    try:
+        tag.TagHeadPosition = target
+    except Exception:
+        head = tag.TagHeadPosition
+        ElementTransformUtils.MoveElement(document, tag.Id, XYZ(target.X - head.X, target.Y - head.Y, 0.0))
+    try:
+        document.Regenerate()
+        tag.HasLeader = False
+        tag.TagHeadPosition = target
+    except Exception:
+        pass        # (an unenclosed room has no place for a tag without a leader: it stands where it should, the leader on)
+
+
+def tidy_placed(document, keep_type_names):
+    """tidy() for the loose room tags of every placed apartment (right after a placement). The tags still in an attached
+    group are left: they came from the apartment's file already tidied (tidy_source)."""
+    room_ids = _placed_room_ids(document)
+    return tidy(document, room_ids, keep_type_names, loose_only=True) if room_ids else (0, 0)
+
+
+def tidy_source(source, source_group, keep_type_names):
+    """The room tags in an apartment's file as it is held in memory (closed without saving), tidied before the apartment
+    is pasted - so they arrive inside their rooms, without leaders. Returns (changed, skipped)."""
+    from Autodesk.Revit.DB.Architecture import Room
+
+    try:
+        from Autodesk.Revit.UI import UIDocument
+
+        if UIDocument(source).GetOpenUIViews().Count:       # (the user has this file open: it is not to be touched)
+            return 0, 0
+    except Exception:
+        pass
+    room_ids = set(member_id.IntegerValue for member_id in source_group.GetMemberIds()
+                   if isinstance(source.GetElement(member_id), Room))
+    return tidy(source, room_ids, keep_type_names) if room_ids else (0, 0)
+
+
+def tidy(document, room_ids, keep_type_names=(), loose_only=False):
     """Turn the leader off and put the head on the middle of the room for every room tag of the rooms
-    `room_ids` (element ids), except tags of the types in `keep_type_names`. Returns (tags changed, tags
-    skipped because their room has no outline or the tag could not be changed)."""
+    `room_ids` (element ids), except tags of the types in `keep_type_names` (and, with `loose_only`, tags that are
+    members of a group). Returns (tags changed, tags skipped because their room has no outline or the tag could not
+    be changed)."""
     from Autodesk.Revit.DB import BuiltInCategory, FilteredElementCollector, Transaction, XYZ
     from Autodesk.Revit.DB.Architecture import RoomTag
     import apartment_group_placement as agp
@@ -183,6 +243,7 @@ def tidy(document, room_ids, keep_type_names=()):
     transaction = Transaction(document, u"Room tags: no leader, in the middle") if own else None
     if own:
         transaction.Start()
+        agp.apply_silent_failure_handling(transaction)      # ("a group has been changed outside group edit mode")
     try:
         for tag in FilteredElementCollector(document).OfCategory(BuiltInCategory.OST_RoomTags).WhereElementIsNotElementType():
             try:
@@ -193,20 +254,37 @@ def tidy(document, room_ids, keep_type_names=()):
                     continue
                 if agp._element_name(document.GetElement(tag.GetTypeId())) in keep_type_names:
                     continue
+                if loose_only and _in_group(tag):
+                    continue
                 point = room.Location.Point if room.Location is not None else None
                 outline = _outline(room) or []
                 head = tag.TagHeadPosition
-                if len(outline) >= 3 and point_in_polygon((head.X, head.Y), outline):
-                    continue        # it stands in its room, as the copied "T" group put it: left as it is
                 centre = room_centre(outline, (point.X, point.Y) if point is not None else None)
+                try:
+                    has_leader = bool(tag.HasLeader)
+                except Exception:
+                    has_leader = False
+                if (centre is not None and not has_leader
+                        and abs(head.X - centre[0]) < 0.2 and abs(head.Y - centre[1]) < 0.2):
+                    continue        # no leader and already on the middle of its room
                 if centre is None:
                     skipped += 1
+                    if skipped <= 6:
+                        agp._log(u"[NOTE] room tag Id {} of room Id {} «{}»: no outline and no point (area {:.2f}) - left as it is.".format(
+                            tag.Id.IntegerValue, room.Id.IntegerValue, agp._element_name(room), room.Area))
                     continue
-                tag.HasLeader = False
-                tag.TagHeadPosition = XYZ(centre[0], centre[1], tag.TagHeadPosition.Z)
+                target = XYZ(centre[0], centre[1], head.Z)
+                try:                                      # (a pinned tag cannot be moved: unpinned first)
+                    if tag.Pinned:
+                        tag.Pinned = False
+                except Exception:
+                    pass
+                _put_without_leader(document, tag, target)
                 changed += 1
-            except Exception:
+            except Exception as error:
                 skipped += 1
+                if skipped <= 6:
+                    agp._log(u"[NOTE] room tag Id {} could not be tidied: {}".format(tag.Id.IntegerValue, error))
         if own:
             transaction.Commit()
     except Exception:

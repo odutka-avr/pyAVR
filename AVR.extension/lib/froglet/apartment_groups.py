@@ -17,30 +17,15 @@ import os
 from Autodesk.Revit.DB import BuiltInCategory, ElementId, FilteredElementCollector
 
 import backend_api
+import froglet_paths
 
 _FT_TO_MM = 304.8
 # Footprints chained by gaps up to this size form one building section
 # (corridors are ~1-2 m; sections are many metres apart).
 SECTION_GAP_FT = 4000.0 / _FT_TO_MM
 
-_EXTENSION_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-
-
-def _tab_dir(extension_dir):
-    """The extension's one "*.tab" folder (its name differs between the two plugins: "Froglet розробка.tab" and
-    "Froglet.tab", so that pyRevit shows them as two tabs)."""
-    for name in sorted(os.listdir(extension_dir)):
-        if name.endswith(u".tab") and os.path.isdir(os.path.join(extension_dir, name)):
-            return os.path.join(extension_dir, name)
-    return os.path.join(extension_dir, u"Froglet.tab")
-
-
-_PICKER_PATH = os.path.join(
-    _tab_dir(_EXTENSION_DIR),
-    u"Вибір планування.panel",
-    u"Вибір плями квартири._impl",
-    u"script.py",
-)
+# (the picker's folder is next to the button's, in the same panel; the tab and the panel are found, not assumed)
+_PICKER_PATH = froglet_paths.picker_script(os.path.dirname(os.path.abspath(__file__)))
 
 _picker_module = {"module": None}
 

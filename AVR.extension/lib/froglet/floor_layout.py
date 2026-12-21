@@ -72,12 +72,15 @@ def apply_states(document, view, regions, items_by_id, states):
     if not states:
         return
 
+    from Autodesk.Revit.DB import TransactionStatus
+
     solid_id = _solid_pattern_id(document)
     blue = _roof_override(BLUE, solid_id)
     green = _roof_override(GREEN, solid_id, GREEN_LINE)
     faded = OverrideGraphicSettings()
     faded.SetSurfaceTransparency(OCCUPIED_TRANSPARENCY)
 
+    failed = []             # the roofs that did NOT get their look (the caller must try them again)
     transaction = Transaction(document, u"Froglet: плями поверху")
     transaction.Start()
     try:
@@ -100,10 +103,13 @@ def apply_states(document, view, regions, items_by_id, states):
                     override = OverrideGraphicSettings()
                 view.SetElementOverrides(ElementId(roof_id), override)
             except Exception:
-                pass
+                failed.append(roof_id)
 
-        transaction.Commit()
+        # (Commit does not throw when Revit rolls the transaction back at the end - it returns the status.)
+        if transaction.Commit() != TransactionStatus.Committed:
+            failed = list(states.keys())
     except Exception:
         transaction.RollBack()
         raise
+    return failed
 

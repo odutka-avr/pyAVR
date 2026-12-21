@@ -38,6 +38,8 @@ def facade_direction(placement):
     if not placement:
         return None
     dir_x, dir_y = placement.get("outsideDirXFt"), placement.get("outsideDirYFt")
+    if dir_x is None or dir_y is None:        # (a footprint with no МЗК side has only the facade direction)
+        dir_x, dir_y = placement.get("facadeDirXFt"), placement.get("facadeDirYFt")
     if dir_x is None or dir_y is None:
         return None
     return float(dir_x), float(dir_y)

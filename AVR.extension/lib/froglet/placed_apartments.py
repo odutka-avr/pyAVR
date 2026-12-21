@@ -76,6 +76,24 @@ def record(document, group, roof_id, name, rvt_path, rooms=None, z=None, pending
     _save(data)
 
 
+def _group_of(document, entry):
+    """The group an apartment / core lives in: the floor's group when it became a part of one (attach_floor_group), its own
+    group otherwise - and again when the floor group is gone (the creation was undone)."""
+    for key in ("floorGroupUid", "groupUid"):
+        uid = entry.get(key)
+        if not uid:
+            continue
+        try:
+            group = document.GetElement(uid)
+        except Exception:
+            group = None
+        if group is not None:
+            if key == "groupUid":
+                entry.pop("floorGroupUid", None)
+            return group
+    return None
+
+
 def live_entries(document):
     """The records whose group still exists in `document`, each with the
     group's current element id. Dead records are pruned from the file."""
@@ -84,10 +102,7 @@ def live_entries(document):
 
     alive, result = [], []
     for entry in stored:
-        try:
-            group = document.GetElement(entry.get("groupUid"))
-        except Exception:
-            group = None
+        group = _group_of(document, entry)
         if group is None:
             continue
 
@@ -96,7 +111,7 @@ def live_entries(document):
             group_id = int(group.Id.Value)
         except Exception:
             group_id = int(group.Id.IntegerValue)
-        result.append(dict(entry, groupId=group_id))
+        result.append(dict(entry, groupId=group_id, inFloorGroup=bool(entry.get("floorGroupUid"))))
 
     if len(alive) != len(stored):
         data[_key(document)] = alive
@@ -134,6 +149,23 @@ def live_rooms(document, z, tolerance_ft=1.5):
     return rooms
 
 
+def live_rooms_named(document, z, tolerance_ft=1.5):
+    """Like live_rooms, but one dict per room: {"t": type, "p": outline in feet, "n": the room's name, "g": the apartment it
+    belongs to (its group's UniqueId)} - the backend's rules need the names (kitchen against kitchen) and which rooms
+    make one apartment (a stair/lift node that already has an apartment keeping its bedroom away)."""
+    rooms = []
+    for entry in live_entries(document):
+        entry_z = entry.get("z")
+        if not entry.get("rooms") or entry_z is None or abs(entry_z - z) > tolerance_ft:
+            continue
+        for room in entry["rooms"]:
+            rooms.append({
+                "t": room["t"], "p": [tuple(point) for point in room["p"]],
+                "n": room.get("n") or u"", "g": entry.get("groupUid"),
+            })
+    return rooms
+
+
 # ---- stair/lift cores placed next to МЗК roofs ("cores" in the same file) ----
 
 def record_core(document, mzk_roof_id, group_uid):
@@ -152,11 +184,8 @@ def live_cores(document):
     stored = data.get(key, [])
     alive = []
     for core in stored:
-        try:
-            exists = document.GetElement(core.get("groupUid")) is not None
-        except Exception:
-            exists = False
-        if exists:
+        group = _group_of(document, core)
+        if group is not None:
             alive.append(core)
     if len(alive) != len(stored):
         data[key] = alive
@@ -164,7 +193,18 @@ def live_cores(document):
             _save(data)
         except Exception:
             pass
-    return dict((core["roofId"], core["groupUid"]) for core in alive)
+    return dict((core["roofId"], core.get("floorGroupUid") or core["groupUid"]) for core in alive)
+
+
+def attach_floor_group(document, group_uids, floor_group_uid):
+    """The apartments and cores whose groups (`group_uids`) were ungrouped into the floor's group `floor_group_uid` stay
+    remembered - their footprints stay occupied - and now live in that group."""
+    data = _load()
+    for entry in data.get(_key(document), []) + data.get(_key(document) + u"::cores", []):
+        # (one that is in an earlier floor group already is found by that group: left pointing at it, it would be forgotten)
+        if entry.get("groupUid") in group_uids or entry.get("floorGroupUid") in group_uids:
+            entry["floorGroupUid"] = floor_group_uid
+    _save(data)
 
 
 # ---- floor slabs ("перекриття", floor_slab) made per level ("slabs" in the same file) ----
