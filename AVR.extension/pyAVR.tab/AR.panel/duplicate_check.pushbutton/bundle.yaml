@@ -1,0 +1,13 @@
+title: Видалення дублікатів
+
+tooltip: |
+  Версія v1.0.0
+  
+  Пошук і безпечне видалення дублікатів елементів у моделі
+  
+  Створено: 23.12.2026
+
+author: G-BIM Kateryna Cherkashyna
+
+engine:
+  persistent: true

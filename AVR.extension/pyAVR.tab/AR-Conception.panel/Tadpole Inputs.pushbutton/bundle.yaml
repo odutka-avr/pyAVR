@@ -1,0 +1,5 @@
+title: Tadpole
+tooltip: Tadpole, розкладка на сервері (кухня) - збирає модель і рахує сонце тут, сходи, коридори й квартири розкладає сервер
+author: Roksolana Kordyiaka
+engine:
+  persistent: true

@@ -1,0 +1,4 @@
+layout:
+  - column_auto_dim
+  - beam_autoreinforcement
+  - column_autoreinforcement

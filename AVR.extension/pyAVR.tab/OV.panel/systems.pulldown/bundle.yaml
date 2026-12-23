@@ -1,0 +1,7 @@
+title: Робота з системами
+tooltip: Оновлення назв систем згідно з їхнім типом та рівнем, створення 3D-схем систем.
+author: AVR
+hyperlink: "https://app.notion.com/p/avrbim/pyAVR-33bba419a45e80df93b8e38208c7e75f?v=210ba419a45e802baf4d000c701d496d&source=copy_link#40fba419a45e806aa476d7d54b829fea"
+layout:
+  - diagrams
+  - rename

@@ -1,0 +1,13 @@
+layout:
+  - insolation
+  - apt_numbering
+  - rooming
+  - tep_check
+  - tep_generator
+  - sheet_rename
+  - sheet_renumber
+  - sheets+
+  - Perem
+  - layers
+  - revealschedule
+  - duplicate_check
